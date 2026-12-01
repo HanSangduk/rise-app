@@ -1,10 +1,10 @@
 ---
 id: P80
 title: 서버 다운(11/21~12/01) 원인 = GCP 결제 계정 닫힘(무료 체험 만료) · 자가복구 재검토 · 다운 중 요청 복구(재시도·멱등 키·복구 감지·외부 감시)
-status: 진행 중
+status: 완료
 domain: cross
 created: 2026-12-01
-completed:
+completed: 2026-12-02
 ---
 
 # P80 — 서버 다운 원인 교차검증 + 복원력 개선
@@ -76,7 +76,21 @@ completed:
 - [x] 반박 라운드 1 → 2차 수정(서버·어드민 대표, 앱 에이전트) + 변이 검사
 - [x] 결제 재활성(람, 새 결제 계정 "Firebase 결제") 뒤 실서버 복구 확인 — 12/1 15:09:41Z부터 12회 연속 정상
 - [x] 커밋 ① P78·P79(다른 세션 완료분, 동의 받음)
-- [ ] 커밋 ② P80 · 푸시 · 배포(백엔드 → TTL → 어드민 → 알림) · PR 머지 · 앱 1.0.3+11 빌드
+- [x] 커밋 ② P80(73dc228) · 푸시 · PR #1 생성
+- [x] 배포(람 승인 "배포도 다 진행 부탁해 승인할테니까"): 백엔드 → TTL → 어드민 → 알림
+- [x] PR #1 머지(723a2c7) → main에 uptime 워크플로 활성 · 수동 1회 실행 성공
+- [x] 앱 1.0.3+11 AAB 빌드·검증 → 플레이 콘솔 비공개 테스트 업로드는 람(이 세션엔 웹 조작 도구가 없다)
+
+### 배포 기록 (2026-12-01 UTC)
+| 단계 | 결과 | 확인 |
+|---|---|---|
+| Cloud Run | `rize-api-00035-qnd` 100% (되돌림 지점 `00034-g6z` — 단 v2.40 이전이라 재시도 중복 주의) | env 6종·liveness /healthz 30s·512Mi·maxScale 20 보존(read-back) · /health 200 · web.app/api/health 200 · /v1/me 401 · 프리플라이트 Allow-Headers에 Idempotency-Key·Expose-Headers(새 코드 실호출) · 새 리비전 ERROR 0 |
+| Firestore TTL | `idempotency_keys.expires_at` **ACTIVE** | gcloud 응답 |
+| Hosting | 배포 순서 가드 통과 → 릴리스 config·공개 API 200·인증 401 | 라이브 번들 `index-Xhxy3RIz.js`에 Idempotency-Key·idempotency_in_progress·배너 문구 각 1 |
+| 알림 | "rize 결제 비활성 감지" 생성 · 기존 2종 런북 갱신 | 스크립트 되읽기(정책 켜짐·런북 일치) |
+| GitHub | PR #1 머지 · uptime 워크플로 active · 수동 실행 run 46678601414 success(두 경로 200 ok) | gh run view |
+| 앱 | `app-release.aab` 1.0.3(11) · com.han.rise · 업로드 키 서명(CN=Rize) · 87.2MB · sha256 69a0c0dc… | merged manifest versionCode 11 · libapp.so에 Idempotency-Key·idempotency_in_progress·retry_attempt |
+- 푸시·PR·머지는 저장소 소유 계정 HanSangduk 토큰을 **명령 1회 한정**(`git -c credential.helper=…`, `GH_TOKEN=`)으로 썼다 — gh 활성 계정(SC-Deogi, 읽기 전용)과 git 설정은 건드리지 않았다.
 
 ## 변경 파일
 - backend/internal/api/idempotency.go(신규) · idempotency_test.go(신규) · router.go · util.go · health.go
