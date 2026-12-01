@@ -52,6 +52,35 @@ if api_idx > spa_idx:
 print('✓ 배포 전 검증: /api 리라이트 + SPA 폴백 + 순서 확인')
 EOF
 
+# ── 1-b) 배포 순서 검증: 백엔드가 Idempotency-Key를 아는가 (P80) ─────────────────
+# P80부터 어드민은 변경 요청(결제 기록·패스 발급…)에 Idempotency-Key를 싣고, 상류 다운 5xx에서
+# **자동 재시도**한다. 서버가 키를 모르면(구 리비전) 응답만 잃은 결제가 재시도로 두 번 기록된다.
+# 그래서 어드민은 반드시 백엔드 **뒤에** 나가야 한다 — 기억이 아니라 여기서 기계로 막는다.
+# 판정: 서버 CORS 프리플라이트의 Allow-Headers에 Idempotency-Key가 있는가(router.go cors()).
+# 3상태(이 스크립트 원칙): 지원 → 진행 / 미지원 확실 → 중단 / 확인 불가(서버 다운 등) → 중단
+# (모르면서 안다고 말하지 않는다). 확인 불가에서 그래도 올려야 하면 SKIP_IDEMPOTENCY_CHECK=1.
+API_ORIGIN=https://rize-api-773077624928.asia-northeast3.run.app
+if [ "${SKIP_IDEMPOTENCY_CHECK:-}" = "1" ]; then
+  echo "⚠ SKIP_IDEMPOTENCY_CHECK=1 — 백엔드 멱등 키 지원 확인을 건너뛴다"
+else
+  pre_code=$(curl -s -m 15 -o /dev/null -D "$SMOKE_BODY" -w '%{http_code}' -X OPTIONS \
+    -H "Origin: $SITE_URL" -H 'Access-Control-Request-Method: POST' \
+    -H 'Access-Control-Request-Headers: idempotency-key' "$API_ORIGIN/v1/me" || echo 000)
+  allow=$(grep -i '^access-control-allow-headers:' "$SMOKE_BODY" | tr 'A-Z' 'a-z' || true)
+  case "$pre_code:$allow" in
+    2*:*idempotency-key*)
+      echo "✓ 배포 순서 검증: 백엔드가 Idempotency-Key를 지원한다" ;;
+    2*:*access-control-allow-headers*)
+      echo "🚫 백엔드가 아직 Idempotency-Key를 모른다(구 리비전) — 백엔드를 먼저 배포할 것:"
+      echo "   gcloud run deploy rize-api --source backend --region asia-northeast3 --project $PROJECT --set-build-env-vars GOOGLE_BUILDABLE=./cmd/server"
+      exit 1 ;;
+    *)
+      echo "🚫 백엔드 멱등 키 지원을 확인할 수 없다(프리플라이트 HTTP $pre_code) — 서버가 응답하지 않는다."
+      echo "   서버부터 살릴 것(https://rize-218c1.web.app/api/health). 그래도 올리려면 SKIP_IDEMPOTENCY_CHECK=1"
+      exit 1 ;;
+  esac
+fi
+
 # ── 2) 어드민 빌드 ───────────────────────────────────────────────────────────
 if [ "${1:-}" != "--no-build" ]; then
   (cd admin && npm run build)

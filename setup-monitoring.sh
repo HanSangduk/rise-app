@@ -58,6 +58,7 @@ fi
 export RUNBOOK='**사용자 진입 경로(Hosting /api → Cloud Run) 장애입니다.**
 
 **1) 어디가 끊겼는지 판단**
+- "rize 결제 비활성 감지" 알림도 왔다 → **결제 계정 문제**. [결제 개요](https://console.cloud.google.com/billing)에서 [활성화] — 재배포·롤백으로는 안 낫는다.
 - "rize-api 다운 감지" 알림도 함께 왔다 → 백엔드가 죽은 것. Cloud Run은 스스로 재시작하므로 5~10분 기다렸다 회복되는지 볼 것. 안 되면 아래 2-B.
 - 이 알림만 왔다 → **백엔드는 살아있고 Hosting 리라이트가 끊긴 것**(2026-08-27 사고와 같은 유형). 아래 2-A.
 
@@ -75,13 +76,20 @@ https://rize-218c1.web.app/api/health 가 {"status":"ok"} 를 주면 정상. HTM
 
 # 백엔드 다운 알림의 런북 — 정작 서버가 죽었을 때 오는 알림인데 종전엔 "확인하세요"뿐이라
 # 폰으로 받아도 할 수 있는 게 없었다. 자동 복구되는 경우와 사람이 손대야 하는 경우를 가른다.
+#
+# P80(2026-12-01): 11/21 장애는 크래시가 아니라 **GCP 결제 계정 닫힘**(무료 체험 90일 만료)이었다 — 이 런북의
+# "5~10분 기다려 보라"는 그 경우 영원히 기다리게 만든다. 그래서 결제 확인을 0번으로 올렸다
+# (결제 전용 알림은 setup-billing-alert.sh).
 export RUNBOOK_BACKEND='**백엔드(rize-api)가 응답하지 않습니다.**
 
-**1) 먼저 5~10분 기다려 볼 것**
+**0) 결제부터 확인 (30초)**
+[Cloud Run 로그](https://console.cloud.google.com/run/detail/asia-northeast3/rize-api/logs?project=rize-218c1)에 "billing is disabled"가 보이면 **기다려도 안 낫습니다** — [결제 계정](https://console.cloud.google.com/billing/linkedaccount?project=rize-218c1)이 닫혔거나 비활성입니다. [결제 개요](https://console.cloud.google.com/billing)에서 [활성화]. 무료 체험 종료 후 30일이 지나면 데이터가 삭제될 수 있습니다.
+
+**1) 결제가 정상이면 5~10분 기다려 볼 것**
 컨테이너가 죽은 것이라면 Cloud Run이 **자동으로 새로 띄웁니다.** 저절로 복구 알림이 오면 끝 — 원인만 나중에 로그로 확인하면 됩니다.
 
 **2) 계속 죽어 있으면 = 최근 배포가 원인일 가능성이 높음**
-[Cloud Run 리비전](https://console.cloud.google.com/run/detail/asia-northeast3/rize-api/revisions?project=rize-218c1) → 트래픽 관리 → **직전 정상 리비전에 100%** (폰에서 가능).
+[Cloud Run 리비전](https://console.cloud.google.com/run/detail/asia-northeast3/rize-api/revisions?project=rize-218c1) → 트래픽 관리 → **직전 정상 리비전에 100%** (폰에서 가능). 단 2026-12 P80 이후 배포된 리비전 중에서 고를 것 — 그 이전 리비전은 요청 멱등 키를 몰라 앱·어드민의 재시도가 결제·회원 등록을 중복시킬 수 있다.
 
 **3) 원인 보기**
 [Cloud Run 로그](https://console.cloud.google.com/run/detail/asia-northeast3/rize-api/logs?project=rize-218c1) — `panic` 또는 `설정 오류`를 검색. 설정 오류면 환경변수 문제라 롤백으로 풀립니다.

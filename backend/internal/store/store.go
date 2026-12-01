@@ -463,5 +463,88 @@ type Store interface {
 	GetCheckinQR(ctx context.Context, centerID string) (*domain.CheckinQR, error)
 	SaveCheckinQR(ctx context.Context, centerID string, q *domain.CheckinQR) error
 
+	// ---- 요청 멱등 키(Idempotency-Key 미들웨어, v2.40 · P80) ----
+	// ReserveIdempotency — id(= hex(sha256(uid\x00key)))의 레코드를 **원자적으로** 판정·선점한다.
+	// 결과는 IdempotencyOutcome.Kind: 없음/만료(expires_at <= now) → 새 pending 선점(Reserved),
+	// done + 같은 fingerprint → Replay(저장 응답 동봉), fingerprint 다름 → Mismatch,
+	// pending + lease_until > now → InProgress, pending + lease 만료 → 인수(Reserved, lease 재설정).
+	// 동시 N호출이면 Reserved는 정확히 하나여야 한다(두 구현 모두 — conformance가 고정).
+	ReserveIdempotency(ctx context.Context, id, fingerprint string, now time.Time) (IdempotencyOutcome, error)
+	// CompleteIdempotency — 선점한 레코드를 done으로 바꾸고 응답(상태·Content-Type·본문)을 저장한다.
+	// expires_at은 그대로 둔다. 레코드가 없으면 ErrNotFound.
+	CompleteIdempotency(ctx context.Context, id string, status int, contentType string, body []byte) error
+	// ReleaseIdempotency — 레코드를 삭제한다(없어도 nil). 실패 응답이면 같은 키 재시도가 다시 실행되게 한다.
+	ReleaseIdempotency(ctx context.Context, id string) error
+
 	Close() error
+}
+
+// ---- 요청 멱등 키 타입(v2.40, P80) ----
+
+const (
+	// IdempotencyLease — pending 선점의 유효 시간. 이 안에 같은 키가 또 오면 InProgress(409),
+	// 지나면(인스턴스가 요청 도중 죽은 경우) 다음 요청이 인수한다.
+	IdempotencyLease = 60 * time.Second
+	// IdempotencyTTL — 레코드 보존 기간(expires_at). 이후엔 없는 것으로 취급한다
+	// (Firestore TTL 정책은 별도로 켠다 — 안 켜도 동작은 같고 문서만 쌓인다).
+	//
+	// 1시간인 이유(P80 반박 검토 — 개인정보): 저장되는 2xx 본문에는 회원 레코드·인바디 수치 같은 개인정보
+	// 사본이 실리고, 회원탈퇴 파기는 이 컬렉션을 훑지 않는다. 쓰는 쪽은 자동 재시도(20초 안)와 재클릭
+	// 기억(클라 10분)뿐이라 24시간은 필요 없는 보관이다. 1시간이면 두 창을 넉넉히 덮고, TTL 삭제 지연(보통
+	// 24시간 안)을 더해도 사본은 하루 안에 사라진다.
+	IdempotencyTTL = 1 * time.Hour
+)
+
+// IdempotencyKind — ReserveIdempotency 판정 결과.
+type IdempotencyKind int
+
+const (
+	IdempotencyReserved   IdempotencyKind = iota + 1 // 호출자가 실행권을 얻었다
+	IdempotencyReplay                                // 완료 응답이 저장돼 있다(Outcome의 Status/ContentType/Body)
+	IdempotencyMismatch                              // 같은 키에 다른 요청 내용
+	IdempotencyInProgress                            // 다른 요청이 처리 중(lease 유효)
+)
+
+// IdempotencyOutcome — ReserveIdempotency 결과. Replay일 때만 Status·ContentType·Body가 채워진다.
+type IdempotencyOutcome struct {
+	Kind        IdempotencyKind
+	Status      int
+	ContentType string
+	Body        []byte
+}
+
+// idempotencyRecord — 두 구현이 공유하는 판정 로직(decideIdempotency)의 입력.
+type idempotencyRecord struct {
+	State       string // "pending" | "done"
+	Fingerprint string
+	LeaseUntil  time.Time
+	CreatedAt   time.Time
+	ExpiresAt   time.Time
+	Status      int
+	ContentType string
+	Body        []byte
+}
+
+const (
+	idemPending = "pending"
+	idemDone    = "done"
+)
+
+// decideIdempotency — rec(nil=없음)와 now로 판정한다. reserve=true면 호출자가 새/갱신
+// 레코드를 써야 한다(Memory·Firestore가 같은 규칙을 쓰도록 한 곳에 둔다).
+func decideIdempotency(rec *idempotencyRecord, fingerprint string, now time.Time) (out IdempotencyOutcome, reserve bool) {
+	if rec == nil || !rec.ExpiresAt.After(now) {
+		return IdempotencyOutcome{Kind: IdempotencyReserved}, true
+	}
+	if rec.Fingerprint != fingerprint {
+		return IdempotencyOutcome{Kind: IdempotencyMismatch}, false
+	}
+	if rec.State == idemDone {
+		return IdempotencyOutcome{Kind: IdempotencyReplay, Status: rec.Status, ContentType: rec.ContentType,
+			Body: append([]byte(nil), rec.Body...)}, false
+	}
+	if rec.LeaseUntil.After(now) {
+		return IdempotencyOutcome{Kind: IdempotencyInProgress}, false
+	}
+	return IdempotencyOutcome{Kind: IdempotencyReserved}, true // lease 만료 — 인수
 }

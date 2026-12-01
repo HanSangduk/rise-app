@@ -76,6 +76,8 @@ func NewRouter(h *Handlers, auth *Authenticator, corsOrigins []string) http.Hand
 		// (auth.go — 값 타입 컨텍스트 값은 파생 컨텍스트 밖에서 안 보인다).
 		r.Use(accessLog(accessLogProject(h), h.accessLogWriter()))
 		r.Use(auth.Middleware)
+		// 요청 멱등 키(v2.40, P80) — principal이 필요하므로 auth **뒤**. 헤더가 없으면 완전 통과.
+		r.Use(idempotency(h))
 
 		r.Get("/me", h.Me)
 		// 회원탈퇴(v2.11) — 앱 안의 계정 삭제(App Store Guideline 5.1.1(v)). 회원 본인 전용.
@@ -240,7 +242,9 @@ func cors(origins []string) func(http.Handler) http.Handler {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Content-Type,Authorization,X-Dev-Uid,X-Dev-Role")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type,Authorization,X-Dev-Uid,X-Dev-Role,Idempotency-Key")
+				// 브라우저(어드민)가 재시도 지시·재생 표식을 읽을 수 있게 노출한다(v2.40).
+				w.Header().Set("Access-Control-Expose-Headers", "Retry-After, Idempotent-Replayed")
 			}
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)

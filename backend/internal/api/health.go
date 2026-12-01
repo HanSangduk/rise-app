@@ -62,6 +62,8 @@ func (h *Handlers) Health(w http.ResponseWriter, r *http.Request) {
 	h.health.mu.Unlock()
 
 	if err != nil {
+		// 캐시 TTL과 같은 15초 — 그 전에 다시 물어도 같은 답이다(v2.40).
+		w.Header().Set("Retry-After", "15")
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "degraded"})
 		return
 	}

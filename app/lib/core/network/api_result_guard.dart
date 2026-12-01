@@ -1,4 +1,5 @@
 import 'package:dio/dio.dart';
+import 'package:rise_member/core/network/retry_interceptor.dart';
 import 'package:rise_member/core/result/failure.dart';
 import 'package:rise_member/core/result/result.dart';
 
@@ -30,14 +31,25 @@ Future<Result<T>> guardApi<T>(Future<T> Function() call) async {
     if (status == 409 && e.response?.data is Map) {
       final body = e.response!.data as Map;
       if (body['code'] == 'join_pending') {
-        return Err(JoinPendingFailure(
-          message: serverMessage ?? '이미 보낸 가입 요청이 있어요 — 센터에서 확인하면 연결돼요',
-          centerId: body['center_id']?.toString() ?? '',
-        ));
+        return Err(
+          JoinPendingFailure(
+            message: serverMessage ?? '이미 보낸 가입 요청이 있어요 — 센터에서 확인하면 연결돼요',
+            centerId: body['center_id']?.toString() ?? '',
+          ),
+        );
       }
     }
     if (status != null && status >= 400 && status < 500) {
       return Err(RejectedFailure(serverMessage ?? '요청을 처리할 수 없어요'));
+    }
+    // 연결·타임아웃·소켓 예외와 502/503/504는 "서버가 지금 못 받는다" — 인터셉터가 이미
+    // 짧게 재시도한 뒤의 결과다. 500·그 밖의 5xx는 종전대로 NetworkFailure.
+    if (isTransportFailure(e) || isUnavailableStatus(status)) {
+      return Err(
+        serverMessage != null
+            ? ServiceUnavailableFailure(serverMessage)
+            : const ServiceUnavailableFailure(),
+      );
     }
     return Err(NetworkFailure(serverMessage ?? '연결이 불안정해요'));
   } on Failure catch (f) {

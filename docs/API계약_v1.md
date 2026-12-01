@@ -4443,3 +4443,63 @@ ip_headers   True-Client-IP · X-Real-IP · Forwarded · Fastly-Client-IP · X-C
 ### 무변경
 - 엔드포인트·인가·에러 포맷. ①의 409는 기존 `{error}` 본문(`ErrConflict`) 그대로다.
 
+
+
+## v2.40 요청 멱등 키(Idempotency-Key) · 일시 장애 503 (2026-12-01, P80, 이 섹션도 계약의 일부)
+
+### ① `Idempotency-Key` 요청 헤더 (옵트인 — 헤더가 없으면 동작 무변경)
+
+```
+Idempotency-Key: <1~128자, [A-Za-z0-9_-]>
+```
+
+- 대상: `POST`·`PUT`·`DELETE`. `multipart/*`(직원 사진 업로드)와 본문 1 MiB 초과 요청은 헤더가 있어도 무시한다(통과).
+- 범위: **사용자(uid)별**이다 — 다른 사용자가 같은 키를 써도 충돌하지 않는다. `/v1/...`와 `/api/v1/...`는 같은 리소스로
+  본다(같은 키로 한쪽 → 다른 쪽 재시도가 재생된다). 같은 요청의 정의는 `메서드 + 경로 + 본문 바이트`다.
+- 보존: 성공(2xx) 응답만 **1시간** 저장한다(P80 반박 검토로 24시간 → 1시간 — 본문에 개인정보 사본이 실리고, 쓰는 쪽은 자동 재시도 20초·재클릭 기억 10분뿐이다). 4xx·5xx는 저장하지 않는다 — 고친 요청이나 나중의 재시도가 실제로 실행된다.
+
+| 상황 | 응답 |
+|---|---|
+| 첫 요청 / 이전 요청이 실패(4xx·5xx)했거나 만료 | 평소대로 실행. 2xx면 응답을 저장 |
+| 같은 키 + 같은 요청, 이미 성공 | 저장된 **status·Content-Type·본문 그대로** + 헤더 `Idempotent-Replayed: true` (핸들러는 실행되지 않는다) |
+| 같은 키 + 다른 요청 내용 | `422` `{error, code:"idempotency_key_reused"}` |
+| 같은 키 + 같은 요청, 아직 처리 중 | `409` `{error, code:"idempotency_in_progress"}` + `Retry-After: 1` |
+| 키 형식 위반 | `400` `{error, code:"idempotency_key_invalid"}` |
+| 멱등 저장소 장애 | `503` `{error, code:"temporarily_unavailable"}` + `Retry-After: 2` (아무것도 실행되지 않았다) |
+
+처리 중 표식(lease)은 60초다 — 인스턴스가 요청 도중 죽어도 60초 뒤의 같은 키 재시도가 이어받아 실행한다.
+
+**클라이언트 지침**
+- **사용자 의도 하나당 키 하나**를 만든다(랜덤 UUID 등). 자동 재시도와, 일시 장애(503·네트워크 끊김) 뒤 사용자가
+  **같은 화면에서 다시 누르는 수동 재제출**에는 **같은 키**를 쓴다.
+- 성공을 받았거나 확정적인 4xx(검증 실패 등)를 받은 뒤, 또는 내용을 바꿔 다시 보낼 때는 **새 키**를 쓴다
+  (내용을 바꾸고 같은 키를 쓰면 422).
+- `409 idempotency_in_progress`는 `Retry-After`만큼 기다렸다 같은 키로 재시도한다.
+- 어드민(브라우저)이 `Retry-After`·`Idempotent-Replayed`를 읽을 수 있도록 CORS에 `Access-Control-Expose-Headers:
+  Retry-After, Idempotent-Replayed`를 싣고, `Idempotency-Key`를 `Access-Control-Allow-Headers`에 추가했다.
+
+### ② 일시 장애는 500이 아니라 503
+
+데이터스토어의 gRPC 상태가 `Unavailable`·`DeadlineExceeded`·`ResourceExhausted`·`Aborted`이거나 컨텍스트 마감이
+지난 경우 응답은 `503` `{"error":"서버가 잠시 바빠요 — 잠시 후 다시 시도해주세요","code":"temporarily_unavailable"}` +
+`Retry-After: 2`다. 클라이언트는 이를 **재시도 대상**으로, 코드 없는 500(버그)은 재시도 비대상으로 구분한다.
+**단 변경 요청(POST)의 JSON 503은 자동 재시도하지 않는다**(P80 반박 검토 HIGH): 핸들러가 실행된 뒤 실패한 것이라 다중
+쓰기 핸들러는 일부를 이미 커밋했을 수 있고(CreateRecurring: 규칙 저장 → 정책 읽기 실패), 서버는 실패한 키를 풀어 주므로
+같은 키 재시도가 **재실행**된다(재현: 규칙 2개). POST 자동 재시도는 "핸들러가 안 돌았음이 확실한" 경우만 — 연결·시간 초과,
+Google 앞단의 **비JSON** 502/503/504, `409 idempotency_in_progress`, `Retry-After` 있는 429. GET·PUT·DELETE는 그대로 재시도한다. 기존의 구체적
+매핑(404·403·409·400 등)과 `media_not_configured` 503(재시도로 안 낫는 설정 문제)은 그대로 우선한다.
+`/health`의 degraded 503에는 `Retry-After: 15`가 붙는다(결과 캐시 TTL과 같다).
+
+### 배포 순서 · 운영
+- **롤백은 v2.40 이상 리비전으로.** P80 이전 리비전(예: `rize-api-00034-g6z`)으로 트래픽을 돌리면 서버가 키를 무시해,
+  응답을 잃은 변경 요청의 재시도·재클릭이 다시 실행될 수 있다(새 앱은 연결 끊김·시간 초과에서 POST를 재시도한다).
+- **서버 먼저, 클라이언트 나중.** 서버가 먼저 나가도 구앱은 헤더를 보내지 않으므로 영향이 없다. 클라이언트가 먼저 나가면
+  구서버는 헤더를 무시해(CORS 허용 헤더만 브라우저 사전요청에서 거부될 수 있다) 멱등이 적용되지 않는다.
+- Firestore 최상위 컬렉션 `idempotency_keys`(문서 `expires_at`)에 TTL 정책을 켠다(소유자가 1회 실행). 켜지 않아도
+  동작은 같다 — 미들웨어는 만료된 레코드를 없는 것으로 취급하고 문서만 쌓인다.
+  ```
+  gcloud firestore fields ttls update expires_at --collection-group=idempotency_keys --enable-ttl --project rize-218c1
+  ```
+
+### 무변경
+- 헤더를 보내지 않는 요청의 응답·부수효과, 엔드포인트·인가·기존 에러 포맷.

@@ -16,8 +16,9 @@ import (
 // (설계00 자문자답 라운드2 Q2·Q3). 키는 대부분 "centerID/id" 합성키로 센터 경계를 흉내낸다 —
 // Firestore가 collection 경로(centers/{centerID}/...)로 자연히 나누는 것과 동등한 격리다.
 type Memory struct {
-	mu  sync.RWMutex
-	seq int
+	mu   sync.RWMutex
+	idem map[string]*idempotencyRecord // 멱등 키(v2.40)
+	seq  int
 
 	userIndex  map[string]*UserIndex         // key: uid
 	joinReqs   map[string]*JoinRequest       // key: id (CenterID는 구조체 필드로 보유)
@@ -1560,6 +1561,46 @@ func (m *Memory) SaveCheckinQR(_ context.Context, centerID string, q *domain.Che
 		cp.IssuedAt = &at
 	}
 	m.checkinQRs[centerID] = &cp
+	return nil
+}
+
+// ReserveIdempotency — 판정·선점이 뮤텍스 하나 안에서 끝난다(원자적).
+func (m *Memory) ReserveIdempotency(_ context.Context, id, fingerprint string, now time.Time) (IdempotencyOutcome, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.idem == nil {
+		m.idem = map[string]*idempotencyRecord{}
+	}
+	out, reserve := decideIdempotency(m.idem[id], fingerprint, now)
+	if reserve {
+		rec := &idempotencyRecord{State: idemPending, Fingerprint: fingerprint,
+			LeaseUntil: now.Add(IdempotencyLease), CreatedAt: now, ExpiresAt: now.Add(IdempotencyTTL)}
+		if old := m.idem[id]; old != nil && old.ExpiresAt.After(now) {
+			rec.CreatedAt, rec.ExpiresAt = old.CreatedAt, old.ExpiresAt // 인수 — 보존 기간은 유지
+		}
+		m.idem[id] = rec
+	}
+	return out, nil
+}
+
+func (m *Memory) CompleteIdempotency(_ context.Context, id string, status int, contentType string, body []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec := m.idem[id]
+	if rec == nil {
+		return ErrNotFound
+	}
+	rec.State = idemDone
+	rec.Status = status
+	rec.ContentType = contentType
+	rec.Body = append([]byte(nil), body...)
+	return nil
+}
+
+func (m *Memory) ReleaseIdempotency(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.idem, id)
 	return nil
 }
 

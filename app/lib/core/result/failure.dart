@@ -12,6 +12,17 @@ final class NetworkFailure extends Failure {
   const NetworkFailure([super.message = '연결이 불안정해요']);
 }
 
+/// 서버에 닿지 못하거나(연결·타임아웃) 서버가 일시적으로 못 받는 중(502/503/504).
+///
+/// 인터셉터가 이미 짧게 재시도한 뒤의 결과라 **프로바이더 재시도는 더 하지 않는다**
+/// (`appRetry`) — 복구는 `serverRecoveryProvider`가 서버가 돌아오면 화면을 다시 불러오게 한다.
+/// [NetworkFailure]의 하위 타입이라 기존 `is NetworkFailure` 분기는 그대로 성립한다.
+final class ServiceUnavailableFailure extends NetworkFailure {
+  const ServiceUnavailableFailure([
+    super.message = '서버에 잠시 연결할 수 없어요 — 잠시 후 다시 시도해주세요',
+  ]);
+}
+
 /// 인증/세션 (로그인 만료, 인증번호 불일치 등).
 final class AuthFailure extends Failure {
   const AuthFailure([super.message = '인증에 실패했어요']);

@@ -7,6 +7,7 @@
 
 import 'dart:async';
 
+import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rise_member/core/result/failure.dart';
 import 'package:rise_member/core/result/retry_policy.dart';
@@ -55,8 +56,50 @@ void main() {
         if (d == null) break;
         total += d;
       }
-      expect(total, lessThan(const Duration(seconds: 2)),
-          reason: '실측 총 대기: $total');
+      expect(
+        total,
+        lessThan(const Duration(seconds: 2)),
+        reason: '실측 총 대기: $total',
+      );
+    });
+  });
+
+  group('ServiceUnavailableFailure — 인터셉터가 이미 재시도했다', () {
+    test('NetworkFailure 하위지만 프로바이더 재시도는 하지 않는다', () {
+      const f = ServiceUnavailableFailure();
+      expect(f, isA<NetworkFailure>());
+      for (var i = 0; i < 4; i++) {
+        expect(appRetry(i, f), isNull);
+      }
+    });
+  });
+
+  group('새어 나온 DioException — 인터셉터가 이미 재시도했다', () {
+    DioException dio(DioExceptionType t, {int? status}) {
+      final ro = RequestOptions(path: '/v1/members');
+      return DioException(
+        requestOptions: ro,
+        type: t,
+        response: status == null
+            ? null
+            : Response<Object?>(requestOptions: ro, statusCode: status),
+      );
+    }
+
+    test('일시적 실패(전송 실패·502/503/504)는 재시도하지 않는다', () {
+      expect(appRetry(0, dio(DioExceptionType.connectionError)), isNull);
+      expect(appRetry(0, dio(DioExceptionType.receiveTimeout)), isNull);
+      expect(
+        appRetry(0, dio(DioExceptionType.badResponse, status: 503)),
+        isNull,
+      );
+    });
+
+    test('일시적이지 않은 DioException(500 등)은 기본 정책에 맡긴다', () {
+      expect(
+        appRetry(0, dio(DioExceptionType.badResponse, status: 500)),
+        isNotNull,
+      );
     });
   });
 

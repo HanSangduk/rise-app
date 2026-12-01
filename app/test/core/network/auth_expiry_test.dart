@@ -87,9 +87,10 @@ void main() {
       }
     });
 
-    test('5xx는 네트워크 실패 — 재시도가 의미 있는 자리다', () async {
+    test('5xx는 네트워크 실패 — 502/503/504는 ServiceUnavailable(NetworkFailure 하위)', () async {
       expect(await _failureOf(500), isA<NetworkFailure>());
       expect(await _failureOf(503), isA<NetworkFailure>());
+      expect(await _failureOf(503), isA<ServiceUnavailableFailure>());
     });
   });
 }

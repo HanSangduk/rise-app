@@ -132,6 +132,18 @@ func runStoreConformance(t *testing.T, newStore func(t *testing.T) Store) {
 	t.Run("BodyPhotoGivenIDIsCreateOnce", func(t *testing.T) {
 		testBodyPhotoCreateOnce(t, newStore(t))
 	})
+	t.Run("IdempotencyReserveCompleteReplay", func(t *testing.T) {
+		testIdemReplay(t, newStore(t))
+	})
+	t.Run("IdempotencyMismatchAndInProgress", func(t *testing.T) {
+		testIdemMismatchInProgress(t, newStore(t))
+	})
+	t.Run("IdempotencyLeaseTakeoverExpiryRelease", func(t *testing.T) {
+		testIdemTakeoverExpiryRelease(t, newStore(t))
+	})
+	t.Run("IdempotencyConcurrentReserveOnlyOne", func(t *testing.T) {
+		testIdemConcurrent(t, newStore(t))
+	})
 }
 
 // ---- 개별 계약 ----
@@ -2353,5 +2365,121 @@ func testBodyPhotoCreateOnce(t *testing.T, st Store) {
 	}
 	if list, _ := st.ListBodyPhotos(ctx, center, "m_once"); len(list) != 2 {
 		t.Errorf("레코드 %d개, want 2", len(list))
+	}
+}
+
+// ---- 요청 멱등 키(v2.40, P80) ----
+
+func idemKind(t *testing.T, st Store, id, fp string, now time.Time) IdempotencyOutcome {
+	t.Helper()
+	o, err := st.ReserveIdempotency(context.Background(), id, fp, now)
+	if err != nil {
+		t.Fatalf("ReserveIdempotency: %v", err)
+	}
+	return o
+}
+
+func testIdemReplay(t *testing.T, st Store) {
+	ctx := context.Background()
+	id := conformanceCenter(t) + "_k"
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if o := idemKind(t, st, id, "fp1", now); o.Kind != IdempotencyReserved {
+		t.Fatalf("첫 호출 = %v, want Reserved", o.Kind)
+	}
+	if err := st.CompleteIdempotency(ctx, id, 201, "application/json; charset=utf-8", []byte(`{"id":"x"}`)); err != nil {
+		t.Fatal(err)
+	}
+	o := idemKind(t, st, id, "fp1", now.Add(time.Second))
+	if o.Kind != IdempotencyReplay || o.Status != 201 || o.ContentType != "application/json; charset=utf-8" || string(o.Body) != `{"id":"x"}` {
+		t.Fatalf("replay = %+v", o)
+	}
+}
+
+func testIdemMismatchInProgress(t *testing.T, st Store) {
+	id := conformanceCenter(t) + "_k"
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	idemKind(t, st, id, "fp1", now)
+	if o := idemKind(t, st, id, "fp1", now.Add(time.Second)); o.Kind != IdempotencyInProgress {
+		t.Fatalf("처리 중 같은 키 = %v, want InProgress", o.Kind)
+	}
+	if o := idemKind(t, st, id, "other", now.Add(time.Second)); o.Kind != IdempotencyMismatch {
+		t.Fatalf("pending + 다른 내용 = %v, want Mismatch", o.Kind)
+	}
+	if err := st.CompleteIdempotency(context.Background(), id, 200, "application/json", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if o := idemKind(t, st, id, "other", now.Add(2*time.Second)); o.Kind != IdempotencyMismatch {
+		t.Fatalf("done + 다른 내용 = %v, want Mismatch", o.Kind)
+	}
+}
+
+func testIdemTakeoverExpiryRelease(t *testing.T, st Store) {
+	ctx := context.Background()
+	base := conformanceCenter(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+
+	// lease 만료 → 인수
+	a := base + "_lease"
+	idemKind(t, st, a, "fp", now)
+	if o := idemKind(t, st, a, "fp", now.Add(IdempotencyLease+time.Second)); o.Kind != IdempotencyReserved {
+		t.Fatalf("lease 만료 후 = %v, want Reserved(인수)", o.Kind)
+	}
+	if o := idemKind(t, st, a, "fp", now.Add(IdempotencyLease+2*time.Second)); o.Kind != IdempotencyInProgress {
+		t.Fatalf("인수 직후 = %v, want InProgress(새 lease)", o.Kind)
+	}
+
+	// expires_at 경과 → 없는 것으로 취급(done이어도 다시 Reserved)
+	b := base + "_exp"
+	idemKind(t, st, b, "fp", now)
+	if err := st.CompleteIdempotency(ctx, b, 200, "application/json", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if o := idemKind(t, st, b, "fp", now.Add(IdempotencyTTL+time.Second)); o.Kind != IdempotencyReserved {
+		t.Fatalf("만료 후 = %v, want Reserved", o.Kind)
+	}
+
+	// Release → 다시 Reserved(없는 id Release도 nil)
+	c := base + "_rel"
+	idemKind(t, st, c, "fp", now)
+	if err := st.ReleaseIdempotency(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ReleaseIdempotency(ctx, c); err != nil {
+		t.Fatalf("없는 레코드 Release = %v, want nil", err)
+	}
+	if o := idemKind(t, st, c, "fp", now.Add(time.Second)); o.Kind != IdempotencyReserved {
+		t.Fatalf("Release 후 = %v, want Reserved", o.Kind)
+	}
+}
+
+func testIdemConcurrent(t *testing.T, st Store) {
+	id := conformanceCenter(t) + "_k"
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	const n = 8
+	kinds := make([]IdempotencyKind, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			o, err := st.ReserveIdempotency(context.Background(), id, "fp", now)
+			if err != nil {
+				t.Errorf("Reserve: %v", err)
+				return
+			}
+			kinds[i] = o.Kind
+		}(i)
+	}
+	wg.Wait()
+	reserved := 0
+	for _, k := range kinds {
+		if k == IdempotencyReserved {
+			reserved++
+		} else if k != IdempotencyInProgress {
+			t.Errorf("예상 밖 결과 %v", k)
+		}
+	}
+	if reserved != 1 {
+		t.Fatalf("Reserved = %d, want 정확히 1 (%v)", reserved, kinds)
 	}
 }

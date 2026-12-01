@@ -1,7 +1,7 @@
 // 회원 관리 — 목업 s-members 1:1(목록 + 상세 패널). 트레이너는 백엔드가 이미 담당만 스코프해
 // 응답하므로(API계약: "역할 스코프 자동"), 화면은 트레이너 필터·검색을 모두 클라이언트에서 처리한다.
 // "계약·결제" 섹션은 v1.1 정합 패치(Contract 엔티티 + GET /v1/payments?member=)로 실데이터 연동한다.
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   Calculator,
   Check,
@@ -1377,6 +1377,10 @@ function MemberFormModal({
   const updateMember = useUpdateMember();
   const pending = createMember.isPending || updateMember.isPending;
   const error = createMember.error ?? updateMember.error;
+  // 동의 시각은 **이 창의 첫 제출 시각** 하나로 고정한다(P80). 매 클릭마다 새로 찍으면 응답을 못 받은
+  // 등록을 다시 누를 때 본문이 달라져 멱등 키가 새로 나가고(api.ts 지문), 서버가 중복 회원을 막지 못한다
+  // (같은 번호 중복 등록은 서버가 허용한다). 창은 성공하면 닫히므로 다음 등록은 새 시각을 받는다.
+  const consentAtRef = useRef<string | null>(null);
 
   function submit() {
     if (!name.trim() || !phone.trim()) return;
@@ -1389,7 +1393,9 @@ function MemberFormModal({
       consent: {
         general,
         sensitive,
-        signed_at: initial?.consent.signed_at ?? (general || sensitive ? new Date().toISOString() : null),
+        signed_at:
+          initial?.consent.signed_at ??
+          (general || sensitive ? (consentAtRef.current ??= new Date().toISOString()) : null),
         revoked_at: initial?.consent.revoked_at ?? null,
       },
     };
@@ -1561,6 +1567,8 @@ function AddContractModal({
   // 발급된 회원권 id 보관 — createPass 성공 후 createPayment가 실패했을 때 재제출하면
   // 발급을 건너뛰고 결제만 재시도해 Pass 이중 발급을 막는다.
   const [createdPassId, setCreatedPassId] = useState<string | null>(null);
+  // 결제 수납 시각 — submitPayment 주석(P80 멱등 키 지문 고정).
+  const paidAtRef = useRef<string | null>(null);
   // v1.5: "결제만 기록" 모드 대상 패스(null = 새 회원권 발급 모드).
   const [payOnlyPassId, setPayOnlyPassId] = useState<string | null>(null);
   // pay-only 전환 시 계약가 프리필이 발급 폼에 입력해둔 금액을 덮는다 — 복귀 대비 보관.
@@ -1632,7 +1640,10 @@ function AddContractModal({
     // 2차는 미납 상태로 기록해 회원 상세 "결제 목록"의 미납 하이라이트·납부 처리로 이어진다.
     // paid_at은 백엔드 도메인 타입이 *time.Time — RFC3339 필수(YYYY-MM-DD는 400).
     // due는 계약 확정된 날짜 문자열(YYYY-MM-DD) 유지.
-    const paidNow = new Date().toISOString();
+    // 수납 시각은 **첫 제출 시각** 하나로 고정한다(P80) — 응답을 못 받은 결제를 다시 누를 때 본문이 같아야
+    // 같은 멱등 키가 실려(api.ts 지문) 서버가 첫 기록을 돌려준다. 매번 새로 찍으면 결제가 두 번 기록된다.
+    // 성공하면 창이 닫히므로 다음 계약은 새 시각을 받는다.
+    const paidNow = (paidAtRef.current ??= new Date().toISOString());
     const firstAmount = split ? Math.ceil(paidAmount / 2) : paidAmount;
     const installments: Payment["installments"] = split
       ? [

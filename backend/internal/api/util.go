@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,6 +12,8 @@ import (
 	"strings"
 
 	"github.com/go-chi/chi/v5/middleware"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/ramsang/rise-backend/internal/domain"
 	"github.com/ramsang/rise-backend/internal/store"
@@ -160,6 +163,11 @@ func writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		errors.Is(err, domain.ErrInvalidBodyPoses),
 		errors.Is(err, errBadRequest):
 		writeJSON(w, http.StatusBadRequest, errBody{Error: userMessage(err)})
+	case isTransientStoreError(err):
+		// 일시 장애(v2.40) — 데이터스토어 순단·과부하는 버그(500)와 구분한다. 클라이언트는 503 +
+		// Retry-After로 같은 요청(같은 Idempotency-Key)을 자동 재시도한다. 원문은 로그에만.
+		log.Printf("transient store error: reqid=%s %s %s: %v", middleware.GetReqID(r.Context()), r.Method, r.URL.Path, err)
+		writeTemporarilyUnavailable(w)
 	default:
 		// 내부 오류 원문은 로그로만 남기고 응답에는 노출하지 않는다.
 		p, _ := principalFrom(r.Context())
@@ -167,6 +175,40 @@ func writeErr(w http.ResponseWriter, r *http.Request, err error) {
 			middleware.GetReqID(r.Context()), r.Method, r.URL.Path, p.UID, err)
 		writeJSON(w, http.StatusInternalServerError, errBody{Error: "서버 오류가 발생했습니다"})
 	}
+}
+
+// isTransientStoreError — 에러 체인에 재시도로 낫는 gRPC 코드(Unavailable·DeadlineExceeded·
+// ResourceExhausted·Aborted)나 context.DeadlineExceeded가 있는가. context.Canceled는 해당 없음
+// (호출자가 끊은 것 — 기존 동작 유지).
+func isTransientStoreError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	// errors.Join 등 다중 래핑까지 훑는다 — status.FromError는 최상위 한 겹만 본다.
+	var walk func(error) bool
+	walk = func(e error) bool {
+		if e == nil {
+			return false
+		}
+		if gs, ok := e.(interface{ GRPCStatus() *status.Status }); ok {
+			switch gs.GRPCStatus().Code() {
+			case codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted, codes.Aborted:
+				return true
+			}
+		}
+		switch u := e.(type) {
+		case interface{ Unwrap() error }:
+			return walk(u.Unwrap())
+		case interface{ Unwrap() []error }:
+			for _, c := range u.Unwrap() {
+				if walk(c) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(err)
 }
 
 // userMessage — 도메인 sentinel은 한국어 문구로 치환하고, errors.Join으로 겹친 내부 마커

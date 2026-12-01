@@ -52,6 +52,87 @@ func NewFirestore(ctx context.Context, projectID string) (*Firestore, error) {
 
 func (f *Firestore) Close() error { return f.c.Close() }
 
+// ---- 요청 멱등 키(v2.40) — 최상위 컬렉션 idempotency_keys/{id}, expires_at에 TTL 정책(별도 설정) ----
+
+func (f *Firestore) idemRef(id string) *firestore.DocumentRef {
+	return f.c.Collection("idempotency_keys").Doc(id)
+}
+
+// ReserveIdempotency — get → 판정 → set을 한 트랜잭션으로(OCC: 동시 선점은 한쪽이 재시도돼
+// 새 상태 위에서 다시 판정한다 — Reserved는 정확히 하나).
+func (f *Firestore) ReserveIdempotency(ctx context.Context, id, fingerprint string, now time.Time) (IdempotencyOutcome, error) {
+	if err := checkDocID(id); err != nil {
+		return IdempotencyOutcome{}, err
+	}
+	ref := f.idemRef(id)
+	var out IdempotencyOutcome
+	err := f.c.RunTransaction(ctx, func(_ context.Context, tx *firestore.Transaction) error {
+		out = IdempotencyOutcome{} // 재시도마다 초기화
+		var rec *idempotencyRecord
+		snap, err := tx.Get(ref)
+		switch {
+		case err == nil:
+			var d struct {
+				State       string    `firestore:"state"`
+				Fingerprint string    `firestore:"fingerprint"`
+				LeaseUntil  time.Time `firestore:"lease_until"`
+				CreatedAt   time.Time `firestore:"created_at"`
+				ExpiresAt   time.Time `firestore:"expires_at"`
+				Status      int       `firestore:"status"`
+				ContentType string    `firestore:"content_type"`
+				Body        []byte    `firestore:"body"`
+			}
+			if err := snap.DataTo(&d); err != nil {
+				return err
+			}
+			rec = &idempotencyRecord{State: d.State, Fingerprint: d.Fingerprint, LeaseUntil: d.LeaseUntil,
+				CreatedAt: d.CreatedAt, ExpiresAt: d.ExpiresAt, Status: d.Status, ContentType: d.ContentType, Body: d.Body}
+		case errors.Is(mapNotFound(err), ErrNotFound):
+			// rec = nil
+		default:
+			return err
+		}
+		o, reserve := decideIdempotency(rec, fingerprint, now)
+		out = o
+		if !reserve {
+			return nil
+		}
+		created, expires := now, now.Add(IdempotencyTTL)
+		if rec != nil && rec.ExpiresAt.After(now) {
+			created, expires = rec.CreatedAt, rec.ExpiresAt // 인수 — 보존 기간 유지
+		}
+		return tx.Set(ref, map[string]any{
+			"state": idemPending, "fingerprint": fingerprint,
+			"lease_until": now.Add(IdempotencyLease), "created_at": created, "expires_at": expires,
+		})
+	})
+	if err != nil {
+		return IdempotencyOutcome{}, err
+	}
+	return out, nil
+}
+
+func (f *Firestore) CompleteIdempotency(ctx context.Context, id string, status int, contentType string, body []byte) error {
+	if err := checkDocID(id); err != nil {
+		return err
+	}
+	_, err := f.idemRef(id).Update(ctx, []firestore.Update{
+		{Path: "state", Value: idemDone},
+		{Path: "status", Value: status},
+		{Path: "content_type", Value: contentType},
+		{Path: "body", Value: body},
+	})
+	return mapNotFound(err)
+}
+
+func (f *Firestore) ReleaseIdempotency(ctx context.Context, id string) error {
+	if err := checkDocID(id); err != nil {
+		return err
+	}
+	_, err := f.idemRef(id).Delete(ctx)
+	return err
+}
+
 // center — centers/{centerID} 문서 참조. 대부분의 컬렉션이 이 아래에 매달린다.
 func (f *Firestore) center(centerID string) *firestore.DocumentRef {
 	return f.c.Collection("centers").Doc(centerID)

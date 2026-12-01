@@ -5,6 +5,7 @@
 //
 // ⚠ 계약 확장 가정이 붙은 메서드는 [가정 N] 주석으로 표시(src/lib/types.ts 하단 설명과 대응).
 import { auth } from "./firebase";
+import { IdempotencyRegistry, isTransientError, requestFingerprint } from "./resilience";
 import type {
   BodyPhoto,
   BodyPhotoCreateRequest,
@@ -104,18 +105,25 @@ async function authHeader(): Promise<{ Authorization?: string }> {
 // 라우터 404 `route_not_found`: 종전엔 "이 배포에 그 주소가 없다"(미배포)와 "그 id의 문서가
 // 없다"(이미 처리됨·경합)가 status도 본문도 같아서, 어드민이 후자를 전자로 읽고 대표에게
 // **"그동안은 승인만 처리하세요"라고 지시**했다 — 그 승인이 P55 C-2(회원 기록 전부 상실)다.
+//
+// upstreamDown — Hosting·Google 프론트엔드가 낸 **HTML 502/503/504**(P80). Cloud Run이 응답을
+// 못 만든 상태(인스턴스 없음·기동 중·결제 비활성)라 transport와 달리 **일시적**이다 — 2026-11-21
+// 결제 비활성 장애 때 이 503이 transport로 분류돼 자동 재시도·복구 재조회가 전부 꺼졌다.
+// resilience.ts의 isTransientError·shouldRetryMutation이 이 플래그를 본다.
 export class ApiError extends Error {
   readonly status: number;
   readonly data: unknown;
   readonly transport: boolean;
   readonly code: string;
-  constructor(message: string, status: number, data?: unknown, transport = false, code = "") {
+  readonly upstreamDown: boolean;
+  constructor(message: string, status: number, data?: unknown, transport = false, code = "", upstreamDown = false) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.data = data;
     this.transport = transport;
     this.code = code;
+    this.upstreamDown = upstreamDown;
   }
 }
 
@@ -176,6 +184,17 @@ const OFFLINE_MSG = "인터넷 연결이 끊긴 것 같아요 — 연결을 확�
 // (이 제품에 관리자는 없다 — 대표 본인이 최상위 사용자다). 실제로 가능한 유일한 다음 행동만 남긴다.
 const TRANSPORT_MSG = "지금 자료를 불러올 수 없어요 — 잠시 후 다시 시도해주세요";
 
+// 상류(Cloud Run)가 응답하지 못했을 때의 문구(P80) — 서버가 죽었다 살아나는 중이거나 기동 중이다.
+// 화면 위 연결 배너(ConnectionBanner)가 "연결되면 자동으로 다시 불러와요"를 따로 말한다.
+const UPSTREAM_MSG = "서버에 잠시 연결할 수 없어요 — 잠시 후 다시 시도해주세요";
+
+// 서버 생존 탐침 주소 — 복구 감지(main.tsx)가 장애 중에만 두드린다. 무인증·15초 캐시(health.go).
+export const HEALTH_URL = `${BASE}/health`;
+
+// 변경 요청의 멱등 키(계약 v2.40, P80) — 사용자 의도 하나에 키 하나. 규칙은 resilience.ts 주석.
+const MUTATING = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const idempotency = new IdempotencyRegistry();
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers ?? { "Content-Type": "application/json" });
   const bearer = await authHeader();
@@ -186,6 +205,28 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     if (devRole) headers.set("X-Dev-Role", devRole);
     if (devUid) headers.set("X-Dev-Uid", devUid);
   }
+  // 변경 요청에는 Idempotency-Key를 싣는다. 응답을 못 받은 요청(일시 장애)은 지문을 기억해 두었다가
+  // 같은 내용을 다시 보낼 때(자동 재시도든 대표의 재클릭이든) **같은 키**를 쓴다 → 첫 요청이 사실
+  // 처리됐다면 서버가 저장된 응답을 돌려준다(이중 결제·이중 발급 방지). 구서버는 이 헤더를 무시한다.
+  const method = (init?.method ?? "GET").toUpperCase();
+  let idem: { fp: string | null; key: string } | null = null;
+  if (MUTATING.has(method) && !headers.has("Idempotency-Key")) {
+    const fp = await requestFingerprint(method, path, init?.body);
+    const key = idempotency.keyFor(fp);
+    headers.set("Idempotency-Key", key);
+    idem = { fp, key };
+  }
+  try {
+    const out = await send<T>(path, init, headers);
+    if (idem) idempotency.settle(idem.fp, idem.key, false, true /* succeeded — 기억 전부 비움 */);
+    return out;
+  } catch (e) {
+    if (idem) idempotency.settle(idem.fp, idem.key, isTransientError(e));
+    throw e;
+  }
+}
+
+async function send<T>(path: string, init: RequestInit | undefined, headers: Headers): Promise<T> {
   // cache: "reload" — 캐시를 **읽지 않고** 항상 네트워크로 나간다. P34에서 Hosting 404가
   // max-age=3600을 달고 나가 브라우저·엣지에 눌러앉는 바람에, 서버를 고쳐도 클라이언트가
   // 캐시된 404를 재생하며 "서버가 죽었다"를 유지했다(시크릿 창에서만 정상 동작).
@@ -239,6 +280,13 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
       } catch {
         /* 에러 바디가 JSON이 아니면 상태코드 폴백 유지 */
       }
+    } else if (res.status === 502 || res.status === 503 || res.status === 504) {
+      // 상류 다운(P80) — Hosting 리라이트는 살아 있고 Cloud Run이 응답을 못 만들었다(인스턴스
+      // 없음·기동 실패·결제 비활성). 리라이트 유실(404 HTML·200 index.html)과 달리 **저절로 낫는
+      // 실패**라 transport로 접지 않는다 — 접으면 재시도·복구 재조회가 꺼진다(11/21 장애에서 그랬다).
+      const text = await res.text().catch(() => "");
+      console.error(`[api] 상류 다운 응답 (${res.status}) ${path}:`, text.slice(0, 200));
+      throw new ApiError(UPSTREAM_MSG, res.status, undefined, false, "", true /* upstreamDown */);
     } else {
       msg = TRANSPORT_MSG;
       // 다음 사고의 진단 시간을 줄이는 흔적 — 무엇이 왔는지(HTML 등) 앞부분만 남긴다.
