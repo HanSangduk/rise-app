@@ -33,7 +33,8 @@ class MyViewModel extends _$MyViewModel {
   Future<MySummary> build() async {
     final memberId = ref.watch(sessionProvider)?.memberId;
     if (memberId == null) {
-      throw const AuthFailure('로그인이 필요해요');
+      // 셸이 떠 있는 채 세션이 비었다 — 리스너가 이동 중이라 문구가 아닌 타입만 낸다(P64).
+      throw const SessionGoneFailure();
     }
     final repo = ref.watch(myRepositoryProvider);
     return _unwrap(await repo.load(memberId));
@@ -76,17 +77,26 @@ class MyViewModel extends _$MyViewModel {
 
   Future<Result<void>> updateConsent({required bool general, required bool sensitive}) async {
     final memberId = ref.read(sessionProvider)?.memberId;
-    if (memberId == null) return const Err(AuthFailure('로그인이 필요해요'));
+    if (memberId == null) return const Err(SessionGoneFailure());
     final repo = ref.read(myRepositoryProvider);
     final result = await repo.updateConsent(memberId: memberId, general: general, sensitive: sensitive);
-    if (result case Ok()) refresh();
+    if (result case Ok()) {
+      // 동의 상태의 출처가 둘이다: 이 뷰모델의 MySummary.consent(마이 탭 토글)와
+      // [myProfileProvider](체형 촬영 셔터의 동의 게이트·기록 탭 포즈 칩). 종전엔 자기 것만
+      // 새로고침해서, 기록 탭이 그 provider를 붙들고 있으면(indexedStack이라 떠나도 산다)
+      // 마이 탭에서 동의를 켜도 셔터가 **앱을 껐다 켜기 전까지** "마이 탭에서 동의해주세요"를
+      // 냈다 — 안내대로 했는데 풀리지 않는 문(P73). 두 출처를 같은 사건에 함께 비운다.
+      ref.invalidate(myProfileProvider);
+      refresh();
+    }
     return result;
   }
 
-  /// 계약 자체서명(POST /v1/contracts/{id}/sign, v1.4) — 성공 시 마이 탭 새로고침.
-  Future<Result<void>> signContract(String contractId) async {
+  /// 계약 자체서명(POST /v1/contracts/{id}/sign, v1.4 · P44 서명 이미지 동봉) —
+  /// 성공 시 마이 탭 새로고침(서명 완료 단계의 [계약서 보기]가 이 재조회 결과를 기다린다).
+  Future<Result<void>> signContract(String contractId, {String? signaturePng}) async {
     final repo = ref.read(myRepositoryProvider);
-    final result = await repo.signContract(contractId);
+    final result = await repo.signContract(contractId, signaturePng: signaturePng);
     if (result case Ok()) refresh();
     return result;
   }

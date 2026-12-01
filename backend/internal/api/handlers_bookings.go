@@ -33,7 +33,7 @@ func (h *Handlers) ListBookings(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) CreateBooking(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFrom(r.Context())
 	var req BookingCreateRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, r, err)
 		return
 	}
@@ -42,6 +42,7 @@ func (h *Handlers) CreateBooking(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
+	setAccessSubject(r.Context(), booking.MemberID) // 접속기록 정보주체(v2.30) — 본문에만 있는 id
 	writeJSON(w, http.StatusOK, booking)
 }
 
@@ -86,7 +87,7 @@ func (h *Handlers) NoshowBooking(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) CreateRecurring(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFrom(r.Context())
 	var req RecurringCreateRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, r, err)
 		return
 	}
@@ -128,7 +129,7 @@ func (h *Handlers) DeleteRecurring(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) Checkin(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFrom(r.Context())
 	var req CheckinRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, r, err)
 		return
 	}
@@ -137,5 +138,6 @@ func (h *Handlers) Checkin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
+	setAccessSubject(r.Context(), booking.MemberID) // 접속기록 정보주체(v2.30) — 서버가 찾은 예약의 회원
 	writeJSON(w, http.StatusOK, booking)
 }

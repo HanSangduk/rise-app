@@ -8,26 +8,10 @@ import { BrandMark } from "@/components/BrandMark";
 import { Button, Input } from "@/components/ui";
 import { DEMO_OWNER, DEMO_TRAINER, useAuth } from "@/lib/auth";
 import { auth } from "@/lib/firebase";
+import { loginErrorKo } from "@/lib/firebaseErrorKo";
 
-// Firebase Auth 오류 코드 → 한국어. invalid-credential은 이메일 열거 보호(기본 ON)로
-// "없는 계정"과 "비번 틀림"을 구분해주지 않는다 — 메시지도 묶어서 안내한다.
-const FB_ERROR_KO: Record<string, string> = {
-  "auth/invalid-credential": "이메일 또는 비밀번호가 맞지 않아요",
-  "auth/user-not-found": "이메일 또는 비밀번호가 맞지 않아요",
-  "auth/wrong-password": "이메일 또는 비밀번호가 맞지 않아요",
-  "auth/invalid-email": "이메일 형식이 올바르지 않아요",
-  "auth/user-disabled": "비활성화된 계정이에요 — 관리자에게 문의하세요",
-  "auth/too-many-requests": "로그인 시도가 너무 많았어요 — 잠시 후 다시 시도해주세요",
-  "auth/network-request-failed": "네트워크 오류가 발생했어요 — 연결을 확인해주세요",
-  "auth/operation-not-allowed": "이메일 로그인이 비활성화돼 있어요 — 관리자에게 문의하세요",
-};
-
-function toKoMessage(e: unknown): string {
-  if (e instanceof FirebaseError) {
-    return FB_ERROR_KO[e.code] ?? `로그인에 실패했어요 (${e.code})`;
-  }
-  return e instanceof Error ? e.message : "로그인에 실패했어요";
-}
+// Firebase Auth 오류 코드 → 한국어 표는 lib/firebaseErrorKo.ts로 공용화했다(P73) — 트레이너
+// 초대·센터 등록의 메일 발송 실패 안내가 같은 표를 쓴다. 원칙("문의하세요"라고 쓰지 않는다)은 거기.
 
 export function Login() {
   const { loginDev, loginEmail, logout, isLoading, error } = useAuth();
@@ -59,7 +43,7 @@ export function Login() {
       if (err instanceof FirebaseError && err.code === "auth/user-not-found") {
         setResetSent(true);
       } else {
-        setFbError(toKoMessage(err));
+        setFbError(loginErrorKo(err));
       }
     } finally {
       setIsPending(false);
@@ -79,7 +63,7 @@ export function Login() {
       // 성공 시 loginEmail이 /v1/me까지 세팅 → isAuthed 전환으로 이 화면이 닫힌다.
       await loginEmail(email.trim(), password);
     } catch (err) {
-      setFbError(toKoMessage(err));
+      setFbError(loginErrorKo(err));
     } finally {
       setIsPending(false);
     }
@@ -93,9 +77,10 @@ export function Login() {
         <div className="text-[22px] font-black">
           RISE <span className="text-brand">CONDITIONING</span>
         </div>
-        <div className="mb-[18px] mt-1 text-[11px] text-muted">
-          라이즈 컨디셔닝 센터 어드민 · powered by PT데스크
-        </div>
+        {/* [P65] 상호를 박지 않는다 — 이 어드민은 **여러 센터가 함께 쓴다**(멀티센터). 로그인
+            전에는 어느 센터 사람인지 알 방법도 없고(세션이 없다), 2호점 대표가 1호점 상호를
+            보고 로그인하게 된다. 로그인 뒤 사이드바가 자기 센터 상호를 띄운다(App.tsx CenterName). */}
+        <div className="mb-[18px] mt-1 text-[11px] text-muted">PT데스크 센터 어드민</div>
 
         <form onSubmit={onSubmit}>
           <div className="mb-2 text-left">
@@ -177,8 +162,10 @@ export function Login() {
           <div className="mt-3 text-left">
             {/* /v1/me 실패 — 자격 문제가 아니라 서버 도달 문제인 경우가 대부분이다.
                 개발 빌드에서만 로컬 백엔드 힌트를 덧붙인다(운영 사용자에게는 무의미한 안내). */}
-            <p className="text-[11px] text-danger">
-              로그인에 실패했어요: {error}
+            {/* {error}는 api.ts가 한국어 완결 문장으로 정규화해 넘긴다(오프라인 포함) —
+                종전 "로그인에 실패했어요: " 접두사를 그대로 두면 문장이 두 번 겹쳐 읽혔다. */}
+            <p className="text-[11px] leading-relaxed text-danger">
+              로그인을 마치지 못했어요. {error}
               {import.meta.env.DEV && " — 백엔드가 :8080에서 실행 중인지 확인하세요."}
             </p>
             {/* 탈출구. Firebase 로그인은 성공했는데 /v1/me가 실패하면(권한 미부여·서버 오류)
@@ -195,7 +182,9 @@ export function Login() {
         )}
 
         <p className="mt-3.5 text-left text-[10.5px] leading-relaxed text-muted">
-          로그인 시 역할(owner/trainer)에 따라 보이는 메뉴·데이터가 다릅니다. 매출·통계는 대표
+          {/* 종전 "역할(owner/trainer)" — 화면 어디에도 없는 영문 코드값이라 그대로 두면
+              대표가 자기 역할을 이 표기로 찾게 된다. 화면에 쓰는 말과 같게 맞춘다. */}
+          로그인 시 역할(대표·트레이너)에 따라 보이는 메뉴·데이터가 다릅니다. 매출·통계는 대표
           전용입니다.
           {import.meta.env.DEV && (
             <>

@@ -185,7 +185,13 @@ class CameraViewModel extends _$CameraViewModel {
   /// 셔터 → 동의 확인 → 촬영 → 업로드(P8).
   Future<void> capture() async {
     final session = ref.read(sessionProvider);
-    if (session == null) return;
+    // 세션이 비었다 — 조용히 끝내지 않는다(P64). 촬영 전이라 잃을 바이트는 없지만,
+    // 셔터에 아무 반응이 없는 것과 "이동 중"이라는 상태는 다르다. 아래 두 메서드와
+    // 같은 규약.
+    if (session == null) {
+      state = state.copyWith(submitting: false, error: const SessionGoneFailure());
+      return;
+    }
     // **확인을 기다리는 사진이 있으면 새로 찍지 않는다.** 지금은 확인 층이 화면을
     // 통째로 덮어 셔터가 눌릴 일이 없지만, 그 층을 부분 오버레이로 바꾸는 순간
     // 회원이 본 것과 다른 사진이 저장된다. 가드는 두 줄이고 그 회귀는 조용하다.
@@ -200,6 +206,8 @@ class CameraViewModel extends _$CameraViewModel {
 
     try {
       final profile = await ref.read(myProfileProvider.future);
+      // 왕복 중 화면이 내려갔으면 여기서 끝낸다 — `_persist`와 같은 규약.
+      if (!ref.mounted) return;
       if (profile.consent?.sensitive != true) {
         state = state.copyWith(
           submitting: false,
@@ -210,8 +218,11 @@ class CameraViewModel extends _$CameraViewModel {
     } catch (_) {
       // 프로필 조회 실패해도 서버가 최종 검증하므로 촬영 자체는 계속 진행.
     }
+    // 위 catch가 "폐기된 ref로 read했다"까지 함께 삼키므로, 다음 read 전에 한 번 더 본다.
+    if (!ref.mounted) return;
 
     final bytes = await ref.read(bodyCameraProvider.notifier).takeJpeg();
+    if (!ref.mounted) return;
     if (bytes == null || bytes.isEmpty) {
       state = state.copyWith(
         submitting: false,
@@ -251,8 +262,18 @@ class CameraViewModel extends _$CameraViewModel {
   /// 검토 화면의 "이 사진으로 저장" — 이때 처음으로 네트워크가 움직인다.
   Future<void> confirmReview() async {
     final pending = state.review;
+    if (pending == null) return;
     final memberId = ref.read(sessionProvider)?.memberId;
-    if (pending == null || memberId == null) return;
+    if (memberId == null) {
+      // 세션이 비었다 — 이유만 세우고 상태는 무너뜨리지 않는다(P64). 종전엔 여기서
+      // 조용히 return해서 [이 사진으로 저장]을 탭한 회원이 아무 피드백도 못 받았다.
+      // `review`를 비우지 않는 건 **리스너가 화면을 내릴 때까지** 검토 층이 그대로 서
+      // 있게 하려는 것이지 사진을 살려 두겠다는 약속이 아니다 — 화면이 내려가면 이
+      // 뷰모델은 autoDispose로 사라지고 바이트도 함께 간다. 세션이 없는 사진은 올릴
+      // 주인이 없으니 그게 맞다.
+      state = state.copyWith(submitting: false, error: const SessionGoneFailure());
+      return;
+    }
     // **검토를 여기서 닫는다 — `_persist` 뒤가 아니라.** `lastSavedMessage`는
     // `copyWith`가 매번 비우는 일회성 필드라(위 클래스 정의), `_persist`가 세워 둔
     // 성공 문구를 뒤이은 `copyWith` 한 번이 지운다. 회원은 저장하고도 아무 확인도
@@ -276,8 +297,14 @@ class CameraViewModel extends _$CameraViewModel {
   /// 재시도 배너의 "다시 저장" — 새로 찍지 않고 손에 든 사진을 그대로 다시 올린다.
   Future<void> retryPendingUpload() async {
     final pending = state.pendingRetry;
+    if (pending == null) return;
     final memberId = ref.read(sessionProvider)?.memberId;
-    if (pending == null || memberId == null) return;
+    if (memberId == null) {
+      // confirmReview와 같은 규약 — 화면이 내려갈 때까지 `pendingRetry`를 무너뜨리지 않고
+      // 이유만 세운다(그 뒤 autoDispose로 사라지는 건 의도).
+      state = state.copyWith(submitting: false, error: const SessionGoneFailure());
+      return;
+    }
     state = state.copyWith(submitting: true, clearError: true, lastSavedMessage: null);
     await _persist(pending, memberId: memberId);
   }
@@ -288,6 +315,12 @@ class CameraViewModel extends _$CameraViewModel {
 
   /// Storage 업로드 → 서버 메타데이터 기록. 어느 단계에서 실패하든 [pendingRetry]에
   /// 진행 상태를 남겨, 재시도가 이미 끝난 단계를 다시 밟지 않게 한다.
+  ///
+  /// **await마다 `ref.mounted`를 본다**(auth_view_model와 같은 규약). 이 메서드는
+  /// 화면이 살아 있는 동안만 의미가 있는데, 왕복 중에 화면이 내려가면(세션 리스너가
+  /// 라우트째 내리는 경우, 회원이 확인 대화상자에서 "나가기"를 고른 경우) 이 뷰모델은
+  /// autoDispose로 사라진다. 그 뒤의 `state =`는 상태를 갱신하는 게 아니라 **던진다** —
+  /// 업로드 실패가 화면에 닿지도 못한 채 zone error로 새는 자리다.
   Future<void> _persist(PendingBodyPhoto pending, {required String memberId}) async {
     var current = pending;
 
@@ -296,6 +329,7 @@ class CameraViewModel extends _$CameraViewModel {
             storagePath: current.storagePath,
             bytes: current.bytes,
           );
+      if (!ref.mounted) return;
       if (uploaded case Err(:final failure)) {
         state = state.copyWith(submitting: false, error: failure, pendingRetry: current);
         return;
@@ -310,6 +344,7 @@ class CameraViewModel extends _$CameraViewModel {
           date: current.capturedAt,
           storagePath: current.storagePath,
         );
+    if (!ref.mounted) return;
 
     result.fold(
       (photo) {

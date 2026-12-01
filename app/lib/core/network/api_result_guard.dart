@@ -1,4 +1,5 @@
 import 'package:dio/dio.dart';
+import 'package:rise_member/core/network/retry_interceptor.dart';
 import 'package:rise_member/core/result/failure.dart';
 import 'package:rise_member/core/result/result.dart';
 
@@ -24,8 +25,31 @@ Future<Result<T>> guardApi<T>(Future<T> Function() call) async {
     if (status == 401) {
       return Err(AuthFailure(serverMessage ?? '로그인이 만료됐어요 — 다시 로그인해주세요'));
     }
+    // 409 + `code: join_pending`(계약 v2.34) — "이미 보낸 요청이 있다"는 서버의 pending 확답이다.
+    // `code`로만 가른다(문구 매칭은 서버가 문장을 다듬는 순간 조용히 깨진다). 구서버는 `code`가
+    // 없어 아래 RejectedFailure로 떨어진다 — 종전 동작(시트 안 빨간 문구) 그대로.
+    if (status == 409 && e.response?.data is Map) {
+      final body = e.response!.data as Map;
+      if (body['code'] == 'join_pending') {
+        return Err(
+          JoinPendingFailure(
+            message: serverMessage ?? '이미 보낸 가입 요청이 있어요 — 센터에서 확인하면 연결돼요',
+            centerId: body['center_id']?.toString() ?? '',
+          ),
+        );
+      }
+    }
     if (status != null && status >= 400 && status < 500) {
       return Err(RejectedFailure(serverMessage ?? '요청을 처리할 수 없어요'));
+    }
+    // 연결·타임아웃·소켓 예외와 502/503/504는 "서버가 지금 못 받는다" — 인터셉터가 이미
+    // 짧게 재시도한 뒤의 결과다. 500·그 밖의 5xx는 종전대로 NetworkFailure.
+    if (isTransportFailure(e) || isUnavailableStatus(status)) {
+      return Err(
+        serverMessage != null
+            ? ServiceUnavailableFailure(serverMessage)
+            : const ServiceUnavailableFailure(),
+      );
     }
     return Err(NetworkFailure(serverMessage ?? '연결이 불안정해요'));
   } on Failure catch (f) {

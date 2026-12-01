@@ -111,7 +111,7 @@ API가 없어서). 즉 운영에서 일치해야 하는 값은 **백엔드 Cloud
 ## Firebase 실연동 (P06 — 완료)
 
 전화번호 인증이 **Firebase Phone Auth 실연동**입니다(프로젝트 `rize-218c1`, 번들·패키지
-`ai.stra.rize`). 스텁은 제거됐습니다.
+`com.han.rise`). 스텁은 제거됐습니다.
 
 - **초기화**: `lib/firebase_options.dart`(수기 유지 — 값 출처는 `android/app/google-services.json`
   · `ios/Runner/GoogleService-Info.plist`)를 `main()`에서 `Firebase.initializeApp(options:)`.
@@ -365,7 +365,7 @@ members/{memberId}/body/{yyyyMMdd}-{pose}-{direction}-{epochMillis}.jpg
   진입. 재등록 상담·수업 선택 참고용(설계03 §9 복원).
 - 슬롯 응답 최소노출(타인 예약 식별자 비수신) 대응 확인.
 
-## 테스트 (테스트 파일 57개 · 약 600 케이스 — 2026-08-23)
+## 테스트 (테스트 파일 160개 · 약 1,520 케이스 — 2026-09-26 · 정확한 수는 `flutter test` 출력이 진실)
 
 > 종전 README의 "57/57"은 **파일 수**를 케이스 수로 잘못 적은 것이었습니다. `test/` 아래
 > `*_test.dart`가 57개이고, `test(`/`testWidgets(` 호출은 약 600개입니다.

@@ -27,8 +27,13 @@ import (
 //	  slots/{slotKey}  bookings/{id}  recurring/{id}
 //	  homeworks/{id}  hwChecks/{memberID_hwID_date}
 //	  payments/{id}  contracts/{id}(v1.1 정합 패치)  bodyPhotos/{id}  inbody/{id}  checkins/{id}
+//	  consult_requests/{id}(재등록/상담 요청, v2.20 — 회원이 이미 센터 귀속이라 센터 스코프)
 //	users/{uid}            UserIndex(인증 인덱스, 센터 무관 — 설계03 §6 users/{uid} 대응)
 //	join_requests/{id}     JoinRequest(승인 전엔 특정 센터에 귀속되지 않아 최상위)
+//
+// **최상위 컬렉션은 탈퇴 파기의 사각지대다**(P53): PurgeMemberPersonalData는 center(...) 아래만
+// 훑으므로 join_requests에 닿지 못했고, 이름·전화번호가 그대로 살아남았다. 최상위에 회원의
+// 무언가를 새로 두려면 파기 경로를 함께 만들어라(DeleteJoinRequestsByUID가 그 선례다).
 //
 // 주의: 일부 쿼리는 복합 인덱스가 필요하다(예: ledger의 member_id+pass_id 동시 필터).
 // 최초 실행 시 Firestore가 콘솔 링크로 인덱스 생성을 안내한다(wodshot 자문자답 선례와 동일).
@@ -46,6 +51,87 @@ func NewFirestore(ctx context.Context, projectID string) (*Firestore, error) {
 }
 
 func (f *Firestore) Close() error { return f.c.Close() }
+
+// ---- 요청 멱등 키(v2.40) — 최상위 컬렉션 idempotency_keys/{id}, expires_at에 TTL 정책(별도 설정) ----
+
+func (f *Firestore) idemRef(id string) *firestore.DocumentRef {
+	return f.c.Collection("idempotency_keys").Doc(id)
+}
+
+// ReserveIdempotency — get → 판정 → set을 한 트랜잭션으로(OCC: 동시 선점은 한쪽이 재시도돼
+// 새 상태 위에서 다시 판정한다 — Reserved는 정확히 하나).
+func (f *Firestore) ReserveIdempotency(ctx context.Context, id, fingerprint string, now time.Time) (IdempotencyOutcome, error) {
+	if err := checkDocID(id); err != nil {
+		return IdempotencyOutcome{}, err
+	}
+	ref := f.idemRef(id)
+	var out IdempotencyOutcome
+	err := f.c.RunTransaction(ctx, func(_ context.Context, tx *firestore.Transaction) error {
+		out = IdempotencyOutcome{} // 재시도마다 초기화
+		var rec *idempotencyRecord
+		snap, err := tx.Get(ref)
+		switch {
+		case err == nil:
+			var d struct {
+				State       string    `firestore:"state"`
+				Fingerprint string    `firestore:"fingerprint"`
+				LeaseUntil  time.Time `firestore:"lease_until"`
+				CreatedAt   time.Time `firestore:"created_at"`
+				ExpiresAt   time.Time `firestore:"expires_at"`
+				Status      int       `firestore:"status"`
+				ContentType string    `firestore:"content_type"`
+				Body        []byte    `firestore:"body"`
+			}
+			if err := snap.DataTo(&d); err != nil {
+				return err
+			}
+			rec = &idempotencyRecord{State: d.State, Fingerprint: d.Fingerprint, LeaseUntil: d.LeaseUntil,
+				CreatedAt: d.CreatedAt, ExpiresAt: d.ExpiresAt, Status: d.Status, ContentType: d.ContentType, Body: d.Body}
+		case errors.Is(mapNotFound(err), ErrNotFound):
+			// rec = nil
+		default:
+			return err
+		}
+		o, reserve := decideIdempotency(rec, fingerprint, now)
+		out = o
+		if !reserve {
+			return nil
+		}
+		created, expires := now, now.Add(IdempotencyTTL)
+		if rec != nil && rec.ExpiresAt.After(now) {
+			created, expires = rec.CreatedAt, rec.ExpiresAt // 인수 — 보존 기간 유지
+		}
+		return tx.Set(ref, map[string]any{
+			"state": idemPending, "fingerprint": fingerprint,
+			"lease_until": now.Add(IdempotencyLease), "created_at": created, "expires_at": expires,
+		})
+	})
+	if err != nil {
+		return IdempotencyOutcome{}, err
+	}
+	return out, nil
+}
+
+func (f *Firestore) CompleteIdempotency(ctx context.Context, id string, status int, contentType string, body []byte) error {
+	if err := checkDocID(id); err != nil {
+		return err
+	}
+	_, err := f.idemRef(id).Update(ctx, []firestore.Update{
+		{Path: "state", Value: idemDone},
+		{Path: "status", Value: status},
+		{Path: "content_type", Value: contentType},
+		{Path: "body", Value: body},
+	})
+	return mapNotFound(err)
+}
+
+func (f *Firestore) ReleaseIdempotency(ctx context.Context, id string) error {
+	if err := checkDocID(id); err != nil {
+		return err
+	}
+	_, err := f.idemRef(id).Delete(ctx)
+	return err
+}
 
 // center — centers/{centerID} 문서 참조. 대부분의 컬렉션이 이 아래에 매달린다.
 func (f *Firestore) center(centerID string) *firestore.DocumentRef {
@@ -206,7 +292,143 @@ func (f *Firestore) ListJoinRequests(ctx context.Context, centerID string) ([]Jo
 		}
 		out = append(out, *jr)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) }) // 최신 먼저
+	sortJoinRequestsNewest(out) // 최신 먼저, 동률은 ID(order.go — Memory와 같은 규칙)
+	return out, nil
+}
+
+// ListJoinRequestsByUID — 신청자 본인의 요청(센터 무관, v2.34). 계약·근거는 Store 인터페이스 주석.
+// `uid ==` 단일 필드 쿼리(DeleteJoinRequestsByUID와 같은 쿼리)라 복합 인덱스가 필요 없다 —
+// 정렬은 메모리에서 한다(ListJoinRequests와 같은 규약).
+func (f *Firestore) ListJoinRequestsByUID(ctx context.Context, uid string) ([]JoinRequest, error) {
+	out := []JoinRequest{}
+	if uid == "" {
+		return out, nil // `uid == ""`는 uid가 빈 레거시 문서에 실제로 매칭된다 — 남의 대기 상태가 된다
+	}
+	iter := f.c.Collection("join_requests").Where("uid", "==", uid).Documents(ctx)
+	defer iter.Stop()
+	for {
+		snap, err := iter.Next()
+		if errors.Is(err, iterator.Done) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		jr, err := fromDoc[JoinRequest](snap.Data())
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *jr)
+	}
+	sortJoinRequestsNewest(out) // 최신 먼저, 동률은 ID(order.go — Memory와 같은 규칙)
+	return out, nil
+}
+
+// DeleteJoinRequestsByUID — 회원탈퇴의 가입 요청 파기(P53). 계약·근거는 Store 인터페이스 주석.
+//
+// **센터로 좁히지 않는다** — uid 단일 필드 필터라 복합 인덱스도 필요 없다. 삭제는
+// deleteWhereMember와 같은 방식(순회를 끝낸 뒤 지운다 — iterator를 돌면서 같은 컬렉션을
+// 수정하지 않는다). 부분 실패는 지운 만큼의 건수와 함께 올라가고, 재시도가 남은 것을
+// 마저 지운다(각 삭제는 이미 없는 문서에도 성공이라 멱등).
+func (f *Firestore) DeleteJoinRequestsByUID(ctx context.Context, uid string) (int, error) {
+	if uid == "" {
+		// 빈 uid로 훑으면 uid 필드가 빈 문서(레거시·시딩 잔여)를 싹 지운다 — 탈퇴자의 것이
+		// 아닌 문서를 지우는 유일한 경로라 여기서 끊는다. 지울 대상이 없는 것은 에러가 아니다.
+		return 0, nil
+	}
+	iter := f.c.Collection("join_requests").Where("uid", "==", uid).Documents(ctx)
+	defer iter.Stop()
+	refs := []*firestore.DocumentRef{}
+	for {
+		snap, err := iter.Next()
+		if errors.Is(err, iterator.Done) {
+			break
+		}
+		if err != nil {
+			return 0, err
+		}
+		refs = append(refs, snap.Ref)
+	}
+	for i, ref := range refs {
+		if _, err := ref.Delete(ctx); err != nil {
+			return i, err
+		}
+	}
+	return len(refs), nil
+}
+
+// ---- 재등록/상담 요청(계약 v2.20, P42) — 센터 스코프 컬렉션 ----
+
+func (f *Firestore) CreateConsultRequest(ctx context.Context, centerID string, cr *ConsultRequest) (string, error) {
+	ref := f.center(centerID).Collection("consult_requests").NewDoc()
+	cr.ID = ref.ID
+	if cr.CreatedAt.IsZero() {
+		cr.CreatedAt = time.Now().UTC()
+	}
+	if cr.Status == "" {
+		cr.Status = ConsultPending
+	}
+	if _, err := ref.Set(ctx, toDoc(cr)); err != nil {
+		return "", err
+	}
+	return cr.ID, nil
+}
+
+func (f *Firestore) GetConsultRequest(ctx context.Context, centerID, id string) (*ConsultRequest, error) {
+	if err := checkDocID(id); err != nil {
+		return nil, err
+	}
+	snap, err := f.center(centerID).Collection("consult_requests").Doc(id).Get(ctx)
+	if err != nil {
+		return nil, mapNotFound(err)
+	}
+	return fromDoc[ConsultRequest](snap.Data())
+}
+
+// UpdateConsultRequest — 없는 ID면 ErrNotFound(UpdateJoinRequest와 같은 존재 확인 선행).
+func (f *Firestore) UpdateConsultRequest(ctx context.Context, centerID string, cr *ConsultRequest) error {
+	if err := checkDocID(cr.ID); err != nil {
+		return err
+	}
+	ref := f.center(centerID).Collection("consult_requests").Doc(cr.ID)
+	if _, err := ref.Get(ctx); err != nil {
+		return mapNotFound(err)
+	}
+	_, err := ref.Set(ctx, toDoc(cr))
+	return err
+}
+
+func (f *Firestore) ListConsultRequests(ctx context.Context, centerID, memberID string) ([]ConsultRequest, error) {
+	coll := f.center(centerID).Collection("consult_requests")
+	var iter *firestore.DocumentIterator
+	if memberID != "" {
+		iter = coll.Where("member_id", "==", memberID).Documents(ctx)
+	} else {
+		iter = coll.Documents(ctx)
+	}
+	defer iter.Stop()
+	out := []ConsultRequest{}
+	for {
+		snap, err := iter.Next()
+		if errors.Is(err, iterator.Done) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		cr, err := fromDoc[ConsultRequest](snap.Data())
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *cr)
+	}
+	// 오래 기다린 요청이 위로(데스크 큐) — 동률은 ID로 안정화(Memory 구현과 같은 규약).
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out, nil
 }
 
@@ -240,7 +462,7 @@ func (f *Firestore) ListMembers(ctx context.Context, centerID, trainerID, q stri
 		}
 		out = append(out, *mem)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	sortMembersByName(out) // 동명이인은 ID(order.go)
 	return out, nil
 }
 
@@ -301,6 +523,10 @@ func (f *Firestore) PurgeMemberPersonalData(ctx context.Context, centerID string
 		{"hwChecks", &c.HwChecks},
 		{"checkins", &c.Checkins},
 		{"recurring", &c.Recurrings},
+		// consult_requests(P53): 회원이 남긴 자유 서술 메모를 품는다. 여기 없던 동안
+		// 탈퇴는 성공을 보고하면서 그 메모만 남겼다 — 최상위 join_requests와 함께
+		// 이번 결함의 절반이다(다른 절반은 DeleteJoinRequestsByUID가 맡는다).
+		{"consult_requests", &c.ConsultRequests},
 	} {
 		n, err := f.deleteWhereMember(ctx, center.Collection(target.coll), memberID)
 		if err != nil {
@@ -378,7 +604,7 @@ func (f *Firestore) ListLedger(ctx context.Context, centerID, memberID, passID s
 		}
 		out = append(out, *e)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].At.After(out[j].At) }) // 최신 먼저
+	sortLedgerNewest(out) // 최신 먼저, 동률은 ID(order.go)
 	return out, nil
 }
 
@@ -480,6 +706,22 @@ func (f *Firestore) updatePassInTx(ctx context.Context, centerID, passID string,
 			return nil, err
 		}
 	}
+	// 같은 계약 ID가 두 번 지목되면 한 트랜잭션이 같은 문서를 두 번 쓴다(아래 contractWrites) —
+	// 호출측(RefundPass 후보 선정)은 중복 없이 추리지만 여기서 한 번 더 거른다(P40 — P37 리뷰
+	// 권고). 사본으로 거른다: 호출측 슬라이스를 제자리에서 줄이면 재사용하는 쪽이 놀란다.
+	// Memory는 맵 커밋이라 중복이 자연 흡수된다 — 이 가드는 Firestore 쓰기 목록 전용이다.
+	if len(contractIDs) > 1 {
+		seen := make(map[string]struct{}, len(contractIDs))
+		uniq := make([]string, 0, len(contractIDs))
+		for _, cid := range contractIDs {
+			if _, dup := seen[cid]; dup {
+				continue
+			}
+			seen[cid] = struct{}{}
+			uniq = append(uniq, cid)
+		}
+		contractIDs = uniq
+	}
 	passRef := f.center(centerID).Collection("passes").Doc(passID)
 	var out *domain.Pass
 	err := f.c.RunTransaction(ctx, func(_ context.Context, tx *firestore.Transaction) error {
@@ -576,7 +818,7 @@ func (f *Firestore) ledgerInTx(tx *firestore.Transaction, centerID, memberID, pa
 		}
 		out = append(out, *e)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].At.After(out[j].At) })
+	sortLedgerNewest(out) // 최신 먼저, 동률은 ID(order.go)
 	return out, nil
 }
 
@@ -674,6 +916,19 @@ func (f *Firestore) BookAtomic(ctx context.Context, centerID, slotKey string, ca
 		}
 		if len(slot.Teams) == 0 {
 			slot.Capacity = capacity // 비어 있는 슬롯은 현재 정책 용량으로 갱신(v1.5)
+		}
+		// 슬롯 규칙(정원·코치 중복·회원 중복). **이 호출이 통째로 빠져 있었다**(P71 발견):
+		// 이 함수의 머리 주석은 처음부터 "슬롯 읽기 → CanBook 판정 → 예약 생성"이라고 적고
+		// 있었는데 판정만 없었고, Memory 구현(memory.go)에만 있었다. 테스트는 전부 Memory를
+		// 타므로 **프로덕션에서만** 정원이 무제한이었다: 3팀 슬롯에 4팀·5팀이 들어가고, 같은
+		// 코치가 같은 시간에 두 수업을 받고, 같은 회원이 같은 슬롯을 두 번 예약했다(예약 확정
+		// 중 네트워크가 끊겨 재시도하면 실제로 일어난다 — 세션도 두 번 차감된다).
+		// 어드민·앱이 그리는 "3/3 만석"은 그동안 참이 아니었다.
+		//
+		// 위치가 규칙이다: 트랜잭션 안, 슬롯을 **읽은 뒤**, 쓰기 **전**. 서비스 계층에서 미리
+		// 보는 것으로는 못 막는다 — 읽고 판정하는 사이에 남이 커밋하면 그대로 초과한다.
+		if err := domain.CanBook(*slot, booking.TrainerID, booking.MemberID); err != nil {
+			return err
 		}
 
 		// 잔여 청구권 재판정(P13 H1). 패스 문서를 **읽고 또 쓰기** 때문에 같은 패스에 대한 동시
@@ -806,7 +1061,7 @@ func collectBookings(iter *firestore.DocumentIterator) ([]domain.Booking, error)
 		}
 		out = append(out, *b)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].SlotKey < out[j].SlotKey })
+	sortBookingsBySlot(out) // 같은 슬롯은 ID(order.go)
 	return out, nil
 }
 
@@ -1180,7 +1435,7 @@ func (f *Firestore) ListStaff(ctx context.Context, centerID string) ([]domain.St
 		s.Normalize() // v2.0: status 필드가 없는 기존 문서를 active로 승격(GetPolicy와 같은 자리)
 		out = append(out, *s)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	sortStaffByName(out) // 동명이인은 UID(order.go)
 	return out, nil
 }
 
@@ -1243,6 +1498,38 @@ func (f *Firestore) UpdatePayment(ctx context.Context, centerID string, p *domai
 
 func (f *Firestore) ListPayments(ctx context.Context, centerID string) ([]domain.Payment, error) {
 	iter := f.center(centerID).Collection("payments").Documents(ctx)
+	defer iter.Stop()
+	out := []domain.Payment{}
+	for {
+		snap, err := iter.Next()
+		if errors.Is(err, iterator.Done) {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		p, err := fromDoc[domain.Payment](snap.Data())
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *p)
+	}
+	sortByDocID(out, paymentDocID) // order.go — Memory와 같은 규칙
+	return out, nil
+}
+
+// ListPaymentsByMember — 단일 필드 등호 조건이라 복합 인덱스가 필요 없다(자동 인덱스).
+func (f *Firestore) ListPaymentsByMember(ctx context.Context, centerID, memberID string) ([]domain.Payment, error) {
+	return f.listPaymentsWhere(ctx, centerID, "member_id", memberID)
+}
+
+// ListPaymentsByPass — 단일 필드 등호 조건이라 복합 인덱스가 필요 없다(자동 인덱스).
+func (f *Firestore) ListPaymentsByPass(ctx context.Context, centerID, passID string) ([]domain.Payment, error) {
+	return f.listPaymentsWhere(ctx, centerID, "pass_id", passID)
+}
+
+func (f *Firestore) listPaymentsWhere(ctx context.Context, centerID, field, value string) ([]domain.Payment, error) {
+	iter := f.center(centerID).Collection("payments").Where(field, "==", value).Documents(ctx)
 	defer iter.Stop()
 	out := []domain.Payment{}
 	for {
@@ -1426,6 +1713,17 @@ func (f *Firestore) ListContracts(ctx context.Context, centerID, memberID, statu
 // ---- 체형사진 ----
 
 func (f *Firestore) CreateBodyPhoto(ctx context.Context, centerID string, bp *domain.BodyPhoto) (string, error) {
+	if bp.ID != "" {
+		// 호출자가 정한 ID(storage_path 해시 — P76)는 **없을 때만 생성**한다. Create는 문서가 있으면
+		// AlreadyExists로 실패하는 원자 연산이라 동시 재시도 둘 중 하나만 이긴다(확인 후 Set이면 둘 다 쓴다).
+		if _, err := f.center(centerID).Collection("bodyPhotos").Doc(bp.ID).Create(ctx, toDoc(bp)); err != nil {
+			if status.Code(err) == codes.AlreadyExists {
+				return "", ErrAlreadyExists
+			}
+			return "", err
+		}
+		return bp.ID, nil
+	}
 	ref := f.center(centerID).Collection("bodyPhotos").NewDoc()
 	bp.ID = ref.ID
 	if _, err := ref.Set(ctx, toDoc(bp)); err != nil {
@@ -1434,7 +1732,14 @@ func (f *Firestore) CreateBodyPhoto(ctx context.Context, centerID string, bp *do
 	return bp.ID, nil
 }
 
+// GetBodyPhoto / SaveBodyPhoto / DeleteBodyPhoto — 빈 id는 다른 단건 조회와 같은 규칙으로
+// ErrNotFound(errors.go checkDocID). 체형사진 셋만 이 가드가 빠져 있었다(v2.37, P73): 같은 호출이
+// Memory에선 404, 운영에선 InvalidArgument 500이던 그 클래스가 형제 8종은 막히고 여기만 열려 있었다.
+// 회귀는 conformance_test.go testEmptyIDReads가 잡는다.
 func (f *Firestore) GetBodyPhoto(ctx context.Context, centerID, id string) (*domain.BodyPhoto, error) {
+	if err := checkDocID(id); err != nil {
+		return nil, err
+	}
 	snap, err := f.center(centerID).Collection("bodyPhotos").Doc(id).Get(ctx)
 	if status.Code(err) == codes.NotFound {
 		return nil, ErrNotFound
@@ -1446,11 +1751,17 @@ func (f *Firestore) GetBodyPhoto(ctx context.Context, centerID, id string) (*dom
 }
 
 func (f *Firestore) SaveBodyPhoto(ctx context.Context, centerID string, bp *domain.BodyPhoto) error {
+	if err := checkDocID(bp.ID); err != nil {
+		return err
+	}
 	_, err := f.center(centerID).Collection("bodyPhotos").Doc(bp.ID).Set(ctx, toDoc(bp))
 	return err
 }
 
 func (f *Firestore) DeleteBodyPhoto(ctx context.Context, centerID, id string) error {
+	if err := checkDocID(id); err != nil {
+		return err
+	}
 	_, err := f.center(centerID).Collection("bodyPhotos").Doc(id).Delete(ctx)
 	return err
 }
@@ -1505,7 +1816,7 @@ func (f *Firestore) ListBodyPhotos(ctx context.Context, centerID, memberID strin
 		}
 		out = append(out, *bp)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Date > out[j].Date })
+	sortBodyPhotos(out) // 최신 먼저, 같은 날은 ID(order.go)
 	return out, nil
 }
 
@@ -1550,7 +1861,7 @@ func (f *Firestore) ListWorkoutLogs(ctx context.Context, centerID, memberID stri
 		out = append(out, *wl)
 	}
 	// 정렬은 서버 인덱스 대신 여기서(복합 인덱스 요구 회피 — Memory 구현과 동일하게 최신 먼저).
-	sort.Slice(out, func(i, j int) bool { return out[i].Date > out[j].Date })
+	sortWorkoutLogs(out) // 최신 먼저, 같은 날은 ID(order.go)
 	return out, nil
 }
 
@@ -1624,6 +1935,69 @@ func (f *Firestore) SaveCheckinRecord(ctx context.Context, centerID string, c *C
 	return err
 }
 
+// ---- 센터 신원(멀티센터 Phase A) ----
+
+// GetCenter — centers/{id} 문서의 `center` 맵에서 읽는다. 문서·필드가 없으면 빈 값
+// (GetBusiness와 같은 규약 — 읽기가 문서를 만들지 않는다).
+func (f *Firestore) GetCenter(ctx context.Context, centerID string) (*domain.Center, error) {
+	snap, err := f.center(centerID).Get(ctx)
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			return &domain.Center{ID: centerID}, nil
+		}
+		return nil, err
+	}
+	raw, ok := snap.Data()["center"].(map[string]any)
+	if !ok {
+		return &domain.Center{ID: centerID}, nil
+	}
+	c, err := fromDoc[domain.Center](raw)
+	if err != nil {
+		return nil, err
+	}
+	c.Normalize()
+	// 문서 키가 진실 — 맵 안의 id가 손편집으로 어긋나도 키를 따른다. Normalize **뒤**에
+	// 덮는다: 앞에 두면 ToLower가 키를 변조해 키를 그대로 돌려주는 Memory와 케이싱이
+	// 드리프트한다(프로덕션 키는 centerIDPattern이 소문자로 강제하지만 계약은 키 원문이다).
+	c.ID = centerID
+	return c, nil
+}
+
+// SaveCenter — centers/{id} 문서의 `center` 필드만 머지로 쓴다(Policy·business 불침범 —
+// SaveBusiness와 같은 규약).
+func (f *Firestore) SaveCenter(ctx context.Context, c *domain.Center) error {
+	_, err := f.center(c.ID).Set(ctx, map[string]any{"center": toDoc(c)}, firestore.MergeAll)
+	return err
+}
+
+// ListCenters — `center` 신원이 등록된 문서만. GetPolicy 지연 시딩·헬스체크가 만든
+// 정책-only 유령 문서는 name이 없어 자연히 걸러진다. 정렬은 ID 오름차순(결정적 순서).
+func (f *Firestore) ListCenters(ctx context.Context) ([]domain.Center, error) {
+	snaps, err := f.c.Collection("centers").Documents(ctx).GetAll()
+	if err != nil {
+		return nil, err
+	}
+	out := []domain.Center{}
+	for _, snap := range snaps {
+		raw, ok := snap.Data()["center"].(map[string]any)
+		if !ok {
+			continue
+		}
+		c, err := fromDoc[domain.Center](raw)
+		if err != nil {
+			return nil, err
+		}
+		if c.Name == "" {
+			continue
+		}
+		c.Normalize()
+		c.ID = snap.Ref.ID // GetCenter와 같은 순서 — 키 원문이 계약, Normalize가 케이싱을 못 바꾼다
+		out = append(out, *c)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
 // ---- 센터 정책 ----
 
 // GetPolicy — centers/{centerID} 문서 자체에서 정책을 읽는다. 문서가 없으면(최초 접근) 기본값을
@@ -1693,5 +2067,77 @@ func (f *Firestore) GetBusiness(ctx context.Context, centerID string) (*domain.B
 // toDoc(b)는 빈 칸도 키로 포함하므로 "칸을 비워 지우기"가 머지에서도 그대로 반영된다.
 func (f *Firestore) SaveBusiness(ctx context.Context, centerID string, b *domain.Business) error {
 	_, err := f.center(centerID).Set(ctx, map[string]any{"business": toDoc(b)}, firestore.MergeAll)
+	return err
+}
+
+// ---- 시설 신고 상태(체육시설업, P42) ----
+
+// GetFacility — 센터 문서의 `facility` 맵에서 읽는다. 문서·필드가 없으면 **기본값**
+// (report_status="unknown", ErrNotFound 아님 — GetBusiness와 같은 "읽기가 문서를 만들지
+// 않는다" 규약). Normalize를 읽기에 태워 구 문서(절 부재)·손편집 값도 늘 3값 중 하나로
+// 나간다 — 스탬프 게이트·응답이 이 값을 그대로 분기 조건으로 쓴다.
+func (f *Firestore) GetFacility(ctx context.Context, centerID string) (*domain.Facility, error) {
+	snap, err := f.center(centerID).Get(ctx)
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			return &domain.Facility{ReportStatus: domain.FacilityStatusUnknown}, nil
+		}
+		return nil, err
+	}
+	raw, ok := snap.Data()["facility"].(map[string]any)
+	if !ok {
+		return &domain.Facility{ReportStatus: domain.FacilityStatusUnknown}, nil
+	}
+	fac, err := fromDoc[domain.Facility](raw)
+	if err != nil {
+		return nil, err
+	}
+	fac.Normalize()
+	return fac, nil
+}
+
+// SaveFacility — 센터 문서의 `facility` 필드만 머지로 쓴다(Policy·Business·center 불침범 —
+// SaveBusiness와 같은 규약, P27 SavePolicy 교훈). toDoc(fac)는 빈 칸도 키로 포함하므로
+// 상태를 되돌리거나 번호를 비우는 재제출이 머지에서도 그대로 반영된다(절 단위 통 교체).
+func (f *Firestore) SaveFacility(ctx context.Context, centerID string, fac *domain.Facility) error {
+	_, err := f.center(centerID).Set(ctx, map[string]any{"facility": toDoc(fac)}, firestore.MergeAll)
+	return err
+}
+
+// ---- 데스크 체크인 QR 토큰(센터 비밀, P49) ----
+
+// GetCheckinQR — 센터 문서의 `checkin_qr` 맵에서 읽는다. 문서·필드가 없으면 **빈 값**
+// (ErrNotFound 아님 — GetFacility와 같은 "읽기가 문서를 만들지 않는다" 규약. 미발급은 정상
+// 상태이고, 체크인 경로가 그 상태를 보고 안내 문구를 고른다).
+//
+// **지연 시딩을 하지 않는 것이 여기서는 특히 중요하다**: 읽기가 토큰을 만들면 회원의 체크인
+// 시도가 곧 발급이 되어, 대표가 인쇄하지도 않은 QR이 유효해진다. 발급은 owner의 명시적
+// 행위(POST rotate)뿐이다.
+func (f *Firestore) GetCheckinQR(ctx context.Context, centerID string) (*domain.CheckinQR, error) {
+	snap, err := f.center(centerID).Get(ctx)
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			return &domain.CheckinQR{}, nil
+		}
+		return nil, err
+	}
+	raw, ok := snap.Data()["checkin_qr"].(map[string]any)
+	if !ok {
+		return &domain.CheckinQR{}, nil
+	}
+	q, err := fromDoc[domain.CheckinQR](raw)
+	if err != nil {
+		return nil, err
+	}
+	q.Normalize() // 손편집 공백이 바이트 비교를 깨지 않도록 — 응답과 대조가 같은 모양을 본다
+	return q, nil
+}
+
+// SaveCheckinQR — 센터 문서의 `checkin_qr` 필드만 머지로 쓴다(Policy·Business·Facility·center
+// 불침범 — SaveFacility와 같은 규약, P27 SavePolicy 교훈). toDoc(q)가 두 키를 전부 포함하므로
+// 절 안에서는 통 교체다 — 재발급이 이전 토큰을 유령으로 남기지 않는다(남으면 옛 인쇄물이
+// 계속 통과해 "재발급하면 무효"가 거짓이 된다).
+func (f *Firestore) SaveCheckinQR(ctx context.Context, centerID string, q *domain.CheckinQR) error {
+	_, err := f.center(centerID).Set(ctx, map[string]any{"checkin_qr": toDoc(q)}, firestore.MergeAll)
 	return err
 }

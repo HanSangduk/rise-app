@@ -16,6 +16,16 @@
          찍는 앱이 마이크를 요구하는 모양이 된다. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" tools:node="remove"/>
 
+    <!-- image_picker_android가 갤러리 호환용으로 READ_EXTERNAL_STORAGE를 **무제한으로**
+         병합해 넣는다(우리 매니페스트엔 선언한 적이 없다). 그대로 두면 Android 13+에서도
+         저장소 권한을 요구하는 앱으로 보이고, Play가 매니페스트와 Data safety 신고를
+         교차검증할 때 "사진 접근"의 근거를 설명해야 한다.
+         이 앱이 갤러리를 쓰는 유일한 자리는 인바디 결과지 선택이고 그것도 시스템 포토피커를
+         타므로, 13+(API 33+)에서는 이 권한이 필요 없다 — 구버전 기기 호환 범위로 잘라 둔다.
+         제거가 아니라 상한인 이유: API 32 이하에서는 포토피커 백포트가 없어 실제로 필요하다. -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" tools:replace="android:maxSdkVersion"/>
+
     <!-- camerax는 카메라를 required=true로 병합한다 — 카메라 없는 기기에서 스토어
          설치가 막힌다. QR·체형촬영을 못 쓸 뿐 예약·회원권은 정상 동작하므로
          선택 기능으로 낮춘다(mobile_scanner도 required="false"로 선언한다). -->
@@ -59,6 +69,14 @@
               android:name="io.flutter.embedding.android.NormalTheme"
               android:resource="@style/NormalTheme"
               />
+            <!-- Flutter 딥링크 끔(P75): 이 앱은 딥링크가 없다(app_router.dart). 엔진 기본값(켜짐)이면 이
+                 액티비티에 data를 실은 명시적 인텐트가 오는 순간 실행 중에도 onNewIntent → 라우터로 들어가
+                 go_router "Page Not Found"가 뜬다(exported + singleTop). iOS에서 Firebase reCAPTCHA 복귀 URL로
+                 실제로 터진 결함 클래스다. 엔진은 **액티비티** 메타데이터만 읽는다 — application 단에 두면 무효.
+                 test/core/router/platform_deeplink_gate_test.dart가 지킨다. -->
+            <meta-data
+              android:name="flutter_deeplinking_enabled"
+              android:value="false" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>

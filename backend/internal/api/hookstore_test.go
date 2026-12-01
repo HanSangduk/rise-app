@@ -113,6 +113,15 @@ func failFirst(op string, err error) func(string, int) error {
 
 // ---- 래핑(돈·세션 경로가 부르는 메서드) ----
 
+// GetUserIndex — P56: "가드가 조용히 꺼지지 않는다" 테스트가 이 조회를 실패시킨다.
+// JoinApprove의 좀비 승인 방어선(P55 C-2)이 이 호출 하나에 걸려 있다.
+func (h *hookStore) GetUserIndex(ctx context.Context, uid string) (*store.UserIndex, error) {
+	if err := h.enter("GetUserIndex"); err != nil {
+		return nil, err
+	}
+	return h.Store.GetUserIndex(ctx, uid)
+}
+
 func (h *hookStore) GetPass(ctx context.Context, centerID, id string) (*domain.Pass, error) {
 	if err := h.enter("GetPass"); err != nil {
 		return nil, err
@@ -279,6 +288,89 @@ func (h *hookStore) GetMember(ctx context.Context, centerID, id string) (*domain
 		return nil, err
 	}
 	return h.Store.GetMember(ctx, centerID, id)
+}
+
+// GetFacility — 스탬프 게이트의 latch-off 불변("래치 OFF면 facility 읽기조차 없다" —
+// 스토어 접근 횟수까지 오늘과 동일) 카운트 검증용(P42). 실패 스윕(hookedOps)에는 넣지
+// 않는다 — 그 스윕은 돈·세션 원자성 경로 대상이고 이 읽기는 스탬프 선택 전용이다.
+func (h *hookStore) GetFacility(ctx context.Context, centerID string) (*domain.Facility, error) {
+	if err := h.enter("GetFacility"); err != nil {
+		return nil, err
+	}
+	return h.Store.GetFacility(ctx, centerID)
+}
+
+// GetStaff — 예약·고정 스케줄 생성의 퇴사자·휴무일 방어선이 스토어 순단에 조용히 꺼지지 않는지
+// (v2.37, P73 — TestGuardsDoNotSilentlyOpenOnStoreFailure) 재현용. hookedOps에는 넣지 않는다.
+func (h *hookStore) GetStaff(ctx context.Context, centerID, uid string) (*domain.Staff, error) {
+	if err := h.enter("GetStaff"); err != nil {
+		return nil, err
+	}
+	return h.Store.GetStaff(ctx, centerID, uid)
+}
+
+// SaveStaff — 사진 업로드(v2.25)의 **찢어진 쓰기** 재현용. 업로드는 이미 끝났는데 프로필
+// 저장이 실패하는 창이 실제로 존재하고, 그때 방금 올린 오브젝트를 정리하지 않으면 아무도
+// 가리키지 않는 파일이 버킷에 남는다(발견 경로 0 — P22가 체형사진에서 겪은 그 상태).
+// hookedOps(돈·세션 원자성 스윕)에는 넣지 않는다 — 그쪽 관심사가 아니다.
+func (h *hookStore) SaveStaff(ctx context.Context, centerID string, s *domain.Staff) error {
+	if err := h.enter("SaveStaff"); err != nil {
+		return err
+	}
+	return h.Store.SaveStaff(ctx, centerID, s)
+}
+
+// SaveUserIndex — 퇴사 ②단계(UserIndex 강등, v2.31)의 **부분 실패** 재현용. ②가 실패했을 때
+// ③ 사진 파기가 일어나지 않아야(파일 무삭제·URL 유지·status active) "삭제는 불가역이라 ①② 뒤"라는
+// 순서 근거가 테스트로 고정된다 — Memory는 절대 실패하지 않아 이 래핑 없이는 주입할 수 없다.
+// hookedOps(돈·세션 원자성 스윕)에는 넣지 않는다 — 그쪽 관심사가 아니다.
+func (h *hookStore) SaveUserIndex(ctx context.Context, idx *store.UserIndex) error {
+	if err := h.enter("SaveUserIndex"); err != nil {
+		return err
+	}
+	return h.Store.SaveUserIndex(ctx, idx)
+}
+
+// DeleteJoinRequestsByUID — 탈퇴 ⑤단계(P53)의 **부분 실패** 재현용. 이 단계가 실패했을 때
+// 회원 문서가 아직 가명화되지 않아야(=재시도 자격이 남아야) 이름·번호가 영구히 살아남지
+// 않는다 — 단계 자리의 근거를 실측하는 유일한 수단이다. hookedOps(돈·세션 원자성 스윕)에는
+// 넣지 않는다 — 그쪽 관심사가 아니다.
+func (h *hookStore) DeleteJoinRequestsByUID(ctx context.Context, uid string) (int, error) {
+	if err := h.enter("DeleteJoinRequestsByUID"); err != nil {
+		return 0, err
+	}
+	return h.Store.DeleteJoinRequestsByUID(ctx, uid)
+}
+
+// ListHwChecks / ListHwChecksByMember / ListPaymentsByPass — 읽기 범위 검증용(v2.38, P74): "회원 1명
+// 조회가 센터 전체를 읽지 않는다", "환불 정산이 센터 전체 결제를 읽지 않는다"를 호출 횟수로 잰다.
+// hookedOps(돈·세션 원자성 스윕)에는 넣지 않는다 — 그쪽 관심사가 아니다.
+func (h *hookStore) ListHwChecks(ctx context.Context, centerID string) ([]domain.HwCheck, error) {
+	if err := h.enter("ListHwChecks"); err != nil {
+		return nil, err
+	}
+	return h.Store.ListHwChecks(ctx, centerID)
+}
+
+func (h *hookStore) ListHwChecksByMember(ctx context.Context, centerID, memberID string) ([]domain.HwCheck, error) {
+	if err := h.enter("ListHwChecksByMember"); err != nil {
+		return nil, err
+	}
+	return h.Store.ListHwChecksByMember(ctx, centerID, memberID)
+}
+
+func (h *hookStore) ListPaymentsByMember(ctx context.Context, centerID, memberID string) ([]domain.Payment, error) {
+	if err := h.enter("ListPaymentsByMember"); err != nil {
+		return nil, err
+	}
+	return h.Store.ListPaymentsByMember(ctx, centerID, memberID)
+}
+
+func (h *hookStore) ListPaymentsByPass(ctx context.Context, centerID, passID string) ([]domain.Payment, error) {
+	if err := h.enter("ListPaymentsByPass"); err != nil {
+		return nil, err
+	}
+	return h.Store.ListPaymentsByPass(ctx, centerID, passID)
 }
 
 // hookedOps — 찢어진 쓰기 스윕이 하나씩 실패시켜 볼 메서드 목록. 위에서 래핑한 것과 같아야

@@ -100,9 +100,10 @@ member 셀프 스코프 강제, consent 전이 시각, 부분 PUT 머지, 셀프
 | `internal/api/service_scope_test.go` | 쓰기 경로 담당 경계(v2.5) | 4 |
 | `internal/api/service_hwschedule_wiring_test.go` · `service_inbody_date_test.go` | 배선 회귀 | 1 + 1 |
 | `internal/api/service_contract_test.go` | 전자계약 전이·경합(v2.15) | 10 |
+| `internal/api/service_checkin_qr_test.go` | 데스크 QR 발급·재발급·누출 방지(v2.23) | 10 |
 | `internal/api/hookstore_test.go` | 실패 주입용 훅 스토어(테스트 없음, 헬퍼) | 0 |
 
-현재 총계(2026-08-29, P37 시점 재집계): **api 179 · domain 84 · store 9 · config 2 = 274**
+현재 총계(2026-08-30, P49 시점 재집계): **api 234 · domain 86 · store 9 · config 3 = 332**
 (그중 1개는 아래 에뮬레이터 태그가 있어야 돈다). 위 표의 파일별 숫자는 각 파일이 만들어진
 시점 것이라 이후 추가분을 반영하지 않는다 — 정확한 값은 `grep -c "^func Test"`. 종전 README가
 적어 둔 "api 통합 34케이스"는 v1.5, "총계 182"는 v2.7 시점 숫자다.
@@ -162,17 +163,20 @@ GET  /v1/body-photos  POST /v1/body-photos  GET /v1/inbody  POST /v1/inbody
 GET  /v1/staff  POST /v1/staff(v1.8 초대·재고용)  POST /v1/staff/{uid}/offdays
 PUT  /v1/staff/{uid}  POST /v1/staff/{uid}/transfer|deactivate|reactivate   (v2.0 생애주기)
 GET  /v1/center(v1.1·v1.4 member 공개)  PUT /v1/center(v1.4 정책 편집)
+GET  /v1/center/checkin-qr  POST /v1/center/checkin-qr/rotate   (v2.23 데스크 QR 발급, owner 전용)
 GET  /v1/workout-logs  POST /v1/workout-logs        (v1.4 수업 기록)
 GET  /v1/recurrings?include_expired=                 (v1.4 고정 스케줄 관리 · v2.3 만료 규칙 포함)
 DELETE /v1/recurrings/{id}?keep_bookings=            (v2.3: 204 → 200 {cancelled, kept})
 POST /v1/passes/{id}/refund                          (v1.4 환불 실행)
 POST /v1/contracts/{id}/sign                         (v1.4 회원 자체서명)
 PUT  /v1/staff/{uid}/profile                         (v1.6 트레이너 공개 프로필)
+POST /v1/staff/{uid}/photo                           (v2.25 프로필 사진 업로드, owner 전용 — STORAGE_BUCKET 필수)
 GET  /healthz  GET /health  ← Cloud Run(run.app)에서는 /health만 사용 — GFE가 /healthz를 가로챔(P06)
 ```
 
-라우터에 실제로 등록된 `/v1` 라우트는 **54개**이고, 전부 `/v1/*`과 `/api/v1/*` **양쪽에 미러
-마운트**된다(이유는 아래 "배포" 절). 위 목록은 그 미러를 접어서 적은 것이다.
+라우터에 실제로 등록된 `/v1` 라우트는 **71개**(2026-09-26, v2.37 기준 — 정확한 수는 `router.go`의
+`v1` 클로저가 진실이다)이고, 전부 `/v1/*`과 `/api/v1/*` **양쪽에 미러 마운트**된다(이유는 아래 "배포" 절).
+위 목록은 그 미러를 접어서 적은 것이다.
 
 **v1.4 기능 패치(2026-08-22, 기능 갭 리서치·UX 여정 검수 — 계약 문서 "## v1.4 기능 패치" 섹션)**:
 코어 루프의 마지막 구멍(수업기록)과 owner 여정 데드엔드 4곳을 채웠다 — WorkoutLog 엔티티+
@@ -362,12 +366,46 @@ gcloud run deploy rize-api --source backend --region asia-northeast3 --project r
 | `USE_FIRESTORE` | `true` | Firestore 스토어 사용 |
 | `GCP_PROJECT` · `FIREBASE_PROJECT` | `rize-218c1` | 둘 다 필요 — 후자가 있으면 dev 헤더는 무시된다 |
 | `DEFAULT_CENTER_ID` | `rise` | 센터 부트스트랩 |
-| `CHECKIN_QR_TOKEN` | (운영 토큰) | 셀프 체크인 대조값. **어드민 설정 화면의 "데스크 체크인 QR"에 대표가 입력해 인쇄한 문자열과 정확히 같아야** 한다(`admin/src/features/CheckinQr.tsx` — 이 값을 돌려주는 API는 없다). 회원 앱은 그 QR을 스캔해 그대로 보낸다(`app/README.md`) |
+| ~~`CHECKIN_QR_TOKEN`~~ | — | **v2.23에서 삭제. 이 변수를 설정하라는 종전 안내는 이제 틀렸다.** 아래 절 참고 |
+| `STORAGE_BUCKET` | `rize-218c1.firebasestorage.app` | **v2.25부터 업로드에 필수.** 두 경로가 쓴다 — 회원탈퇴 시 체형사진 원본 파기(v2.11, 없으면 no-op+기동 경고)와 트레이너 프로필 사진 업로드(v2.25, **없으면 그 엔드포인트가 503**). 파기는 없어도 서비스가 돌지만 업로드는 안 돈다 |
 | `CORS_ORIGINS` | `http://localhost:5174` | 로컬 개발 어드민용. 운영 어드민은 Firebase Hosting에서 같은 오리진의 `/api`로 붙어 **CORS가 발생하지 않는다**(P07) |
 
 **`USE_FIRESTORE=true`인데 `FIREBASE_PROJECT`가 비어 있으면 기동을 거부한다**(P08). 그 조합은 실
 DB에 붙은 채 dev 헤더 인증으로 뜨는 것이라, 헤더만 보내면 누구나 owner가 된다 — 종전엔 경고만
 찍고 기동했다. 검증은 `config.Config.Validate()`(테스트 있음).
+
+### 데스크 체크인 QR — 환경변수가 아니다 (v2.23, P49)
+
+**종전 안내(`CHECKIN_QR_TOKEN`을 설정하고 그 값을 어드민에 손으로 입력)는 폐기됐다.** 그 구조는
+대표가 **알 수 없는 값을 옮겨 적어야** 하는 요구였다(값은 Cloud Run 설정 안에만 있고 대표는 배포
+설정을 볼 수 없다). 지금은 서버가 만들어 서버가 보관한다:
+
+```
+GET  /v1/center/checkin-qr          (owner 전용) → {issued, token, issued_at}
+POST /v1/center/checkin-qr/rotate   (owner 전용) → 새 토큰 발급(바디 없음)
+```
+
+대표는 어드민 설정에서 **발급 버튼만** 누르고 QR을 인쇄한다. 토큰은 `centers/{id}` 문서의
+`checkin_qr` 절에 저장되고(머지 쓰기 — Policy·Business·Facility 불침범), 32자 URL-safe
+base64(crypto/rand)다. **회원·트레이너가 보는 어떤 응답에도 실리지 않는다** — 아는 회원은 집에서
+출석을 찍는다. `GET /v1/center`(5키)와 무인증 `GET /v1/public/business`에 없다는 것을 키 집합
+테스트가 고정한다.
+
+**재발급은 직전 인쇄물을 즉시 무효로 만든다.** 토큰이 샜을 때 대표가 스스로 되돌릴 유일한
+수단이고, 어드민이 누르기 전에 경고하는 근거다.
+
+`CHECKIN_QR_TOKEN` 환경변수와 그 기동 검증(운영에서 저장소 기본값이면 거부)은 **함께 삭제됐다**.
+그 검증은 "미설정 → 저장소의 공개 기본값으로 승격"이라는 fail-open을 막던 것인데, 읽는 코드가
+사라져 막을 대상 자체가 없어졌다. env를 폴백으로 남기지 않은 이유는 **재발급이 이전 토큰을
+무효로 만들지 못하게 되기 때문**이다 — 유출된 env 토큰이 영원히 통과하는데 화면에는 안 보인다.
+fail-closed는 기동 검증에서 **요청 경로로** 내려갔다: 미발급 센터의 self_qr은 400 +
+"데스크 체크인 QR이 아직 발급되지 않았습니다 — 어드민 설정에서 발급해 주세요".
+
+배포 후 프로덕션은 **미발급 상태**이므로(종전 env 토큰은 DB로 이관되지 않는다) 대표가 한 번
+발급해야 셀프 체크인이 열린다. 기존 Cloud Run에 `CHECKIN_QR_TOKEN`이 남아 있어도 무해하다
+(읽히지 않고 기동을 막지도 않는다) — 지우는 것이 권고지만 배포 순서에 걸리지 않는다.
+로컬은 `DEV_SEED=true`가 고정 토큰 `rise-desk-checkin`을 심는다(앱 dart-define 기본값과 동일,
+인메모리 전용).
 
 Firestore 서비스 계정에 `roles/datastore.user` 권한이 필요하다. `FIREBASE_PROJECT`를 설정하면
 Firebase Admin SDK가 Cloud Run의 서비스 계정으로 Application Default Credentials를 자동 사용한다
@@ -393,6 +431,122 @@ Firebase Hosting에서 서비스되고 `/api/**`가 이 서비스로 리라이�
 Firestore 보안 규칙은 저장소 루트 `firestore.rules`가 소스 오브 트루스이며 **클라이언트 전면
 차단**이다(모든 접근은 Admin SDK를 쓰는 이 백엔드를 경유 — Admin SDK는 규칙을 우회한다).
 
+### Storage 버킷 — 파기는 선택, 업로드는 필수 (v2.25, P51)
+
+`STORAGE_BUCKET`을 서버가 만지는 경로가 **두 개**이고, 미설정 시 동작이 정반대다.
+
+```
+파기(v2.11 회원탈퇴)        미설정 → 조용한 no-op + 기동 경고.  체형사진 업로드는 클라이언트
+                            SDK가 하므로 이 값이 없어도 서비스 자체는 돈다.
+업로드(v2.25 트레이너 사진)  미설정 → 그 엔드포인트가 **503**.   규칙이 클라이언트 쓰기를 막아
+                            둔 경로라 서버만이 쓸 수 있다.
+```
+
+업로드가 no-op으로 떨어지지 않는 이유가 이 절의 요점이다: 조용히 성공하면 어드민은 "저장됨"을
+보고 회원앱은 빈 아바타를 본다. 그 조용한 no-op이 실제로 버킷에 고아 50개를 남긴 사고의
+모양이다(v2.15 reconcile이 그것을 치우려고 생겼다). 그래서 업로드는 실패를 말한다 —
+`{"error":"사진 업로드 저장소가 설정되지 않았어요(관리자에게 STORAGE_BUCKET 설정을 요청해주세요)"}`.
+
+**로컬 개발(`FIREBASE_PROJECT` 미설정, 인메모리)에서는 업로드가 항상 503이다.** Admin SDK 앱이
+없어 Storage 클라이언트를 만들 수 없다. 로컬에서 트레이너 사진을 넣어 보려면 v1.6의 URL 직접
+입력 경로(`PUT /v1/staff/{uid}/profile`의 `photo_url`)를 계속 쓴다 — 그 경로는 제거하지 않았다.
+
+`storage.rules`는 **변경하지 않았다.** `match /staff/photos/{fileName}`의 전면 차단
+(`allow read, write: if false`)이 그대로 옳다: Admin SDK는 규칙을 지나지 않고, 클라이언트는
+서버가 붙인 **다운로드 토큰 URL**로만 읽는다(그 URL도 규칙을 거치지 않는다 — 규칙 주석이
+적어 둔 설계 그대로다).
+
+### 접속기록(안전성 확보조치 기준 §8) — 2년 버킷 · 월 1회 점검 (v2.30, P61)
+
+privacy.html이 약속하는 "개인정보처리시스템 접속기록 2년 이상 보관 · 위·변조 방지 · 점검"의 서버·인프라
+구현이다. 근거는 「개인정보의 안전성 확보조치 기준」(개인정보보호위원회고시 제2026-9호, 2026.7.1. 일부개정·같은 날 시행 —
+law.go.kr 헤더 [시행 2026. 7. 1.] 확인)
+§8 — ①항 2호(고유식별정보 또는 **민감정보**를 처리하는 시스템 → 2년 이상. 이 서비스는 체형사진·체성분을
+민감정보로 취급하므로 회원 수와 무관하게 2년), ②항(점검의 주기·방법·사후조치를 **내부 관리계획으로 정하고
+이행** — 현행 고시에 "월 1회" 문구는 없다; 아래 주기는 우리가 정한 값이고 정했으면 지켜야 이행이다),
+③항(위·변조·도난·분실 방지). 이 절이 그 내부 관리계획이다.
+
+**무엇을 남기나** — 서버(`internal/api/accesslog.go`)가 `/v1`·`/api/v1` 요청 하나당 stdout에 JSON 한 줄
+(`log_type:"access"`). 고시 §2의 접속기록 정의 5요소를 그대로 매핑한다:
+
+| 고시 §2 요소 | 필드 |
+|---|---|
+| 식별자(취급자) | `uid` · `role` · `center_id` |
+| 접속일시 | `time`(RFC3339Nano UTC → LogEntry.timestamp) |
+| 접속지 정보 | `remote_ip`(RealIP 결과: True-Client-IP → X-Real-IP → XFF **첫** 값 순 — **셋 다 클라이언트가 지정할 수 있어 위조 가능**) · `xff_last`(XFF **마지막** 값 = 프록시(GFE)가 덧붙인 값 → **신뢰 값**; Hosting 리라이트 경유는 끝값이 Hosting 프록시라 `x_forwarded_for`의 끝에서 둘째가 클라이언트) · `x_forwarded_for`(원 헤더 전체, 512자 클립) · `user_agent`(512자 클립) · `peer_addr`(RealIP가 덮기 전 TCP 피어 — 앞단 프록시 내부 주소, v2.39) · `ip_headers`(True-Client-IP·X-Real-IP 등 IP 헤더의 **존재**만, v2.39 — RealIP 이전 실측용) |
+| 처리한 정보주체 | `subject.member_id`(path `/members/{id}` · 쿼리 `member` · 핸들러 훅 `setAccessSubject`) · `subject.resource_id`(그 외 `{id}`) · `subject.staff_uid`(`{uid}`) |
+| 수행업무 | `method` · `route`(chi 패턴) · `path`(쿼리 제외) · `status`(헤더 미기록이면 타임아웃 504 / 그 외 500) · `aborted`(패닉으로 끊긴 요청만 true — 헤더가 이미 나갔으면 status는 나간 값 유지) · `latency_ms` · `bytes` |
+| 상관 | `request_id` · `logging.googleapis.com/trace`(Cloud Run 요청 로그와 연결, `GCP_PROJECT` 있을 때만) · `severity`(INFO / 401·403·429 WARNING / 5xx ERROR) · `message` |
+
+**무엇을 절대 남기지 않나**(`accesslog_test.go`가 못 박는다): 요청·응답 본문, `Authorization`·`X-Dev-*` 값,
+쿠키, **쿼리 문자열 원문**(`GET /v1/members?q=이름·번호`가 들어온다 — 화이트리스트 `member` 값만 subject로
+옮긴다), `Principal.Phone`, 이름.
+
+**기록 범위** — 스태프(owner/trainer/superadmin) 요청 **전부** + 역할 무관 **401·403·429**(429는 빈도 제한,
+v2.38 — 제한기가 무엇을 막았는지의 유일한 관측점). 회원(member) 요청은
+**401·403·429 외에는 기록하지 않는다(400·404·5xx 포함)**(§8① "정보주체는 제외한다" + 회원 IP를 2년 쥐는 것은
+최소수집에 역행 — Cloud Run 요청 로그 30일이 운영 목적을 덮는다). `/healthz`·`/health`·`/api/health`·`/v1/public/*`는 v1 클로저 밖이라
+지나지 않는다. 401은 라우팅 전 거부라 `route:"/v1/*"`로 남고 `path`가 단서다. 패닉도 500·ERROR 라인을
+남긴 뒤 같은 값으로 재패닉해 `recoverJSON`이 계약 포맷 500을 만든다.
+
+**어디에 얼마나 쌓이나** — `backend/scripts/setup-access-log.sh`(멱등, 실행은 람):
+
+| 항목 | 값 |
+|---|---|
+| 로그 버킷 | `access-log-2y` · 위치 **asia-northeast3**(privacy.html "서울 리전 보관" — 위치는 생성 후 변경 불가라 global 금지) · 보존 **740일**(2년 731일 + 여유) |
+| sink | `access-log-2y` · 필터 `resource.type="cloud_run_revision" AND resource.labels.service_name="rize-api" AND jsonPayload.log_type="access"` · 같은 프로젝트 버킷이라 IAM 부여 불필요 |
+| _Default 버킷 | 그대로(30일 운영 뷰 유지). access 라인은 두 곳에 들어간다 — 중복량 월 수 MB, 50GiB 무료 한도 안 |
+| 잠금(위·변조 방지) | **미적용**. `--lock`은 불가역(수정·삭제·보존 변경 불가)이라 첫 라인 확인 후 1~2주 운영 → 스키마 안정 확인 → 람 결정. 잠금 전에도 Cloud Logging은 엔트리 편집 API가 없고 보존 정책+IAM으로 삭제를 제한하므로 "위·변조 방지"는 약하게 참, 잠그면 강하게 참 |
+| sink 시작일(2년 시계) | **미실행 — 람이 스크립트 실행 시 기입**. sink는 **비소급**이라 이 날 이전의 접속기록은 존재하지 않는다 |
+| Log Analytics | 켜지 않는다(`--enable-analytics` 불가역). 점검은 `gcloud logging read`만 쓴다 |
+
+**내부 관리계획(§8②)** — 주기 **매월 첫 영업일** · 담당 **람** · 방법 `backend/scripts/access-log-review.sh [YYYY-MM]`
+→ `work_log/access-review/YYYY-MM.md`(uid×업무 건수 · 401/403 목록(시각·remote_ip·xff_last·XFF 전체) · 심야 23~06 KST
+스태프 접속 · 민감정보 경로 `/body-photos`·`/inbody` 상위 uid · 대량 조회(목록 GET — router.go의 목록 라우트
+화이트리스트 `/members`·`/passes`·`/bookings`·`/body-photos`·`/inbody`… 만, `{id}` 단건·`/me`·`/stats`는 제외) —
+이 서비스에 파일 다운로드 기능은 없어 §8②의 "다운로드 상황"은 목록 GET을 route로 식별한다). 점검 기록 파일
+자체가 이행 증거다. 리포트의 `remote_ip`는 위조 가능한 값이므로 접속지 판단은 `xff_last`로 한다(위 표). 사후조치:
+이상 uid → 스태프 deactivate(`POST /v1/staff/{uid}/deactivate`) + 정보주체 통지 여부 판단 + 리포트 6절에 기록.
+
+**점검 절차(매월)** — ① `gcloud auth login`(rizejoy91@gmail.com) → ② `./backend/scripts/access-log-review.sh`
+(지난달; 조회 실패는 exit 1로 멈추고 빈 리포트를 만들지 않는다 — 0건과 실패를 섞지 않는다) → ③ 생성된
+`work_log/access-review/YYYY-MM.md` 6절 판정 체크. **dry-run 스모크**(gcloud 없이 스크립트·리포트 형식 확인 —
+스크립트를 고쳤을 때 반드시): `bash backend/scripts/access-log-review.sh --dry-run backend/scripts/testdata/access-log-entries.sample.json 2026-08`
+→ `/tmp/access-review-2026-08.md`(dry-run은 `work_log/access-review/`에 쓰지 않는다; `--out PATH`로 위치 지정 가능).
+샘플은 실제 LogEntry 모양 — Cloud Logging은 stdout JSON의 `time`·`severity`를 jsonPayload에서 **떼어** 최상위
+`timestamp`·`severity`로 승격하므로 스크립트는 `e.timestamp`를 읽는다(jsonPayload.time은 폴백).
+
+**chi `middleware.Logger`를 제거한 이유** — (1) `RequestURI`에 쿼리가 통째로 실려 `?q=이름·번호`가 30일
+운영 로그에 평문으로 남았다(P56 L9). (2) IP·URL·status·latency·UA는 Cloud Run 요청 로그
+(`run.googleapis.com/requests`)가 자동으로 남긴다. (3) 평문은 필터가 안 된다. **정직한 고지**: 쿼리 문자열
+(예: `GET /v1/members?q=`)은 Cloud Run 요청 로그(30일)에는 **여전히 남는다** — 이번 작업이 없앤 것은
+우리 컨테이너 로그의 두 번째 사본이고, 접속기록 라인(2년)에는 싣지 않는다는 것이다. 요청 로그에서도
+지우려면 `_Default` sink에 제외 필터를 거는 별도 결정이 필요하다(요청 로그 전체가 운영 디버깅에 쓰인다).
+
+**로컬 개발** — 접속기록이 stdout에 찍혀 요청 로그를 대신한다(dev 헤더는 대부분 스태프 uid라 기록됨).
+회원 역할 요청은 안 보인다 — 운영 규칙과 분기를 만들지 않으려고 dev 스위치를 두지 않았다.
+
+**배포 순서(참이 되는 순서)** — ① 서버 배포(라인 생성 시작) → ② 람이 `setup-access-log.sh` 실행(sink 생성
+= 2년 시계 시작) → ③ 위 표의 "sink 시작일" 기입 + privacy.html 개정 이력에 적용일 행 추가 → Hosting 배포.
+②·③ 전에는 privacy.html의 "2년·위변조 방지·점검"이 아직 거짓이다(P56 L9 — 문서에서 의무를 지우는 것은
+답이 아니라 순서를 지키는 것이 답).
+
+### 요청 빈도 제한 — 프로세스 내 토큰 버킷 (v2.38, P74)
+
+| 대상 | 키 | 정상 속도 · 순간 |
+|---|---|---|
+| `POST /v1/join/match`·`join/confirm`·`join/request`·`consult-requests` | 회원 uid | 분당 30 · 15 |
+| `POST /v1/checkin`·`hw-checks`(한 버킷) | 회원 uid | 분당 120 · 40 |
+| `GET /v1/public/business`·`public/center`(+ `/api/v1` 미러) | IP(RealIP) | 분당 60 · 30 |
+| 스태프·superadmin 요청 | 세지 않음 | 어드민 원탭 체크인 포함 — 어드민은 429를 보지 않는다 |
+
+넘으면 `429 {error, code:"rate_limited"}` + `Retry-After`(초, 올림). 수치는 `router.go` 한 곳에서 바꾼다.
+**인스턴스마다 따로 센다** — Cloud Run 인스턴스가 n개면 상한도 n배로 느슨하다(정확한 분산 제한이 필요해지면
+Cloud Armor/Memorystore). 무인증 경로의 IP 키는 XFF로 위조할 수 있어 적대적 방어선이 아니다(App Check 후속).
+키 표는 인스턴스당 1만 개가 상한이고 가득 차면 새 키는 추적 없이 통과한다 — 그때 컨테이너 로그에
+`ratelimit: 키 표 상한(10000)에 걸려 N건을 추적 없이 통과시켰어요`가 분당 최대 한 줄 남는다(위조 IP 폭주 신호).
+회원의 429는 접속기록(v2.30)에 WARNING으로 남는다 — 상한 조정의 근거는 거기서 본다.
+
 ## 알려진 갭 / TODO(정직한 목록)
 
 이 절은 "무엇을 안 만들었는가"를 숨기지 않기 위한 목록이다. API계약_v1.md가 모든 세부사항을
@@ -416,11 +570,42 @@ Firestore 보안 규칙은 저장소 루트 `firestore.rules`가 소스 오브 �
 - **멀티센터 해석은 단일 센터로 단순화**: `users/{uid}.memberships[]`(설계03 §6, 여러 센터 가입)
   대신 `store.UserIndex`가 uid당 센터 1건만 유지한다. 실제 1호 고객(라이즈 컨디셔닝)이 단일
   센터라 v1엔 충분하지만, 진짜 멀티센터 전환 시 슬라이스로 승격해야 한다.
-- **센터 생성 API가 없고, 부트스트랩 owner는 여전히 수동이다**: `centers/{centerId}`는
-  `DEFAULT_CENTER_ID` 환경변수로 부트스트랩되고, 정책(Policy)은 최초 접근 시 기본값이 지연
-  시딩된다. 스태프 생성은 v1.8의 `POST /v1/staff`로 닫혔지만 **그 핸들러가 owner 전용**이라
-  (`!p.IsOwner()` → 403) **최초 owner 한 명은 만들 경로가 없다** — Firestore에 손으로 심어야
-  한다. `store.SeedDemo`는 `DEV_SEED=true` + 인메모리 전용이라 프로덕션 부트스트랩에 못 쓴다.
+- **센터 생성·최초 owner는 v2.16 관리 평면으로 닫혔고, v2.32에서 화면까지 붙었다**(Phase A P41 ·
+  Phase B P65): superadmin이 어드민 **센터 관리** 탭에서 센터 신원 + 정책 기본값 + 최초
+  owner(계정·인덱스·레코드)를 한 번에 만든다(`POST /v1/admin/centers`). 남은 수작업은
+  **최초 superadmin 1회 시딩**뿐 — Firestore 콘솔에서 `users/{uid}` = `{role:"superadmin",
+  center_id:""}`.
+  - **초대 계정의 최초 비밀번호는 생성 응답에 실린다**(v2.36, P71): `POST /v1/admin/centers`와
+    `POST /v1/staff`가 `initial_password`를 돌려주고 어드민이 화면에 띄운다. 값은
+    `INITIAL_STAFF_PASSWORD`(기본 `123456` — Firebase 최저 길이가 6자라 4자리는 불가능하다).
+    **6자 미만이면 기동을 거부한다.** 종전엔 난수를 걸고 비밀번호 재설정 메일에 넘겼는데
+    센터 생성 화면에 그 메일을 보내는 코드가 없어, 새 센터 대표는 로그인할 방법이 0이었다.
+    메일도 이제 함께 나간다 — 이 값은 메일이 무너졌을 때의 경로다.
+  - **관리 평면 목록에 1호점이 안 보이던 것은 v2.35(P70)에서 닫혔다** — `GET /v1/admin/centers`가
+    기본 센터를 상호 없이도 항상 맨 앞에 싣는다(회원용 `GET /v1/join/centers`와 같은 집합).
+  - **그 uid는 센터 owner 계정과 달라야 한다.** UserIndex는 uid당 역할 1개라, 기존 owner 계정을
+    superadmin으로 바꾸면 그 사람은 자기 센터 어드민에서 잠긴다(superadmin은 `/v1/admin/*`과
+    `/v1/me` 외 전부 403). 별도 이메일로 Firebase 계정을 만들고 그 uid를 시딩할 것.
+  - 새 센터 owner는 **비밀번호를 모른 채** 계정만 생긴다(`EnsureUser`가 임의 임시 비밀번호로
+    만든다) — 첫 로그인은 반드시 **비밀번호 재설정 메일**로 한다.
+- **미등록 번호의 가입 요청은 회원이 센터를 고른다**(v2.33, P66): `GET /v1/join/centers`가
+  고를 수 있는 목록(기본 센터 ∪ 신원 등록 센터)을 주고, `POST /v1/join/request`의 `center_id`는
+  **그 목록에 있을 때만** 통과한다(없으면 400). 생략하면 종전대로 Principal의 센터다.
+  앱은 목록이 2곳 이상일 때만 선택을 묻는다.
+- **법정 문서는 센터별이다**(v2.33): `GET /v1/public/business`·`/v1/public/center`가 `?center=`를
+  받는다. 모르는 센터는 **404** — 기본 센터로 폴백하면 그 문서가 거짓 고지가 된다.
+  전자계약은 처음부터 센터 스코프였다(`gatherContractVars`).
+- **대기 상태는 uid로 묻는다**(v2.34, P69): `GET /v1/me.join_request`가 `{status, center_id, created_at}`
+  3칸이고 조회는 `Store.ListJoinRequestsByUID`(센터 무관·최신 먼저). 종전엔 Principal 센터(미연결
+  uid = 기본 센터 폴백) 큐만 훑어 **2호점에 보낸 요청이 /v1/me에 안 실렸다**. 중복 409 본문은
+  `{error, code:"join_pending", center_id}`(판정은 그 센터). `POST /v1/join/approve`는 같은 번호의
+  살아 있는 회원이 있으면 409(승인은 새 레코드를 만든다 — 옳은 연결은 회원의 재인증).
+  `GET /v1/public/center`에 `open_hour`·`close_hour`(대기실 센터 카드용, 양끝 포함 · 앱은 close+1 표기).
+- **회원의 센터는 전화번호가 정한다**(v2.32, P65): `join/match`·`join/confirm`이 `Principal.CenterID`
+  (신규 uid에서는 `DEFAULT_CENTER_ID` 폴백)가 아니라 검증된 번호로 전 센터를 훑는다. 이게
+  없으면 2호점 회원은 앱에서 영원히 연결되지 않는다. (기존 rise 센터는 신원 미등록 상태로도
+  종전과 동일하게 동작한다 — `GET /v1/center`의 name이 ""일 뿐.)
+  `store.SeedDemo`는 여전히 `DEV_SEED=true` + 인메모리 전용이라 프로덕션 부트스트랩에 못 쓴다.
 - **예약 생성 바디의 `kind`**: 계약 예시는 `{slot_key, member_id, pass_id}`뿐이라 kind(pt/group/ot)
   출처가 불명확 — 기본값 `pt`로 채우되 요청에 `kind`가 오면 그대로 쓴다.
 - **체크인 응답/부수효과**: 계약은 검증 규칙만 명시한다. 구현은 `Member.last_visit_at` 갱신
@@ -443,12 +628,24 @@ Firestore 보안 규칙은 저장소 루트 `firestore.rules`가 소스 오브 �
   덮어쓴다(`ListHomeworks`와 동일한 override 패턴 — 불일치 시 에러가 아니라 조용히 본인 스코프로
   대체). trainer는 담당 회원(또는 담당 트레이너 소속 패스로 연결된) 것만, owner는 전체를 본다.
   `Payment`·`Contract`는 엔티티에 `trainer_id`가 없어 연결된 `Pass.trainer_id`로 소유를 판별한다.
-- **전자계약은 "상태 전이"만 있고 문서 실체가 없다**: `POST /v1/contracts/{id}/sign`은 v1.4에
-  생겼고(`Service.SignContract`) `signed_at`·`signer_ip`를 서버가 기록한다. 하지만
-  **`sha256`·`pdf_path`는 필드만 있고 채우는 코드가 0곳이다** — 실제 PDF 생성·해시 봉인 연동이
-  붙어야 채워진다. 즉 지금의 "서명"은 동의 기록이지 위·변조를 증명하는 문서가 아니다.
-  `signer_ip`도 신뢰 프록시(Cloud Run/GCLB) 전제다 — XFF의 **마지막** 홉을 쓴다(v1.5. 첫 항목은
-  클라이언트가 위조할 수 있다).
+- **전자계약 문서 스냅샷 — 발행 래치는 이제 켜져 있다**(v2.18 → **v2.22 ON**, P39·P42·P48):
+  `send`가 `template_version`·`vars`를 확정하고(재발송 = 재확정) `POST /v1/contracts/{id}/sign`이
+  서명 트랜잭션 **안에서** `sha256`(= SHA-256(버전 + canonical_json(vars)))으로 봉인한다.
+  2026-08-30 대표 결정으로 `pt-v1-reported`·`pt-v1-exempt` 두 변형 모두 **issuable=true**
+  (`contract_template.go`) — v2.18이 적어 둔 "래치 OFF로 배포된다"는 **더 이상 사실이 아니다**.
+  다만 래치는 세 게이트 중 첫째일 뿐이라, 지금 실제로 발행을 막고 있는 것은 나머지 둘이다:
+  **① `facility.report_status`가 미선언(unknown)** — 프로덕션 센터가 아직 선언하지 않아 읽기
+  기본값이 unknown → 스탬프 스킵(v2.19) **② Business 6칸 미등록** — 전부-아니면-전무 조립이
+  스킵. 즉 오늘의 관측 가능한 동작 변화는 0이지만 **이건 안전장치가 아니라 잠금 해제다**: 대표가
+  어드민에서 사업자 정보를 등록하고 시설 신고 상태를 선언하는 순간(코드·배포 없이) 다음 발급·재발송부터
+  실제 스탬프가 시작되고, 회원 화면은 요약 고지 → 계약서 본문 렌더로 바뀐다. 래치가 열린
+  대가로 발급·발송이 매번 `facility`를 1회 더 읽는다(v2.19의 latch-off 불변은 이제 롤백
+  구성의 보장이고, 그 구성에서는 여전히 테스트로 증명된다). **템플릿 교체는 첫 서명 전까지만
+  자유**다 — 한 건이라도 서명되면 그 버전은 동결이고 문구 변경은 새 버전 키로 온다(§D ①).
+  `pdf_path`는 §D ③대로 의도적으로 빈 자리다(채우면 "PDF가 있다"는 거짓 신호). **sha256이 빈
+  서명은 요약 고지 기반 동의 기록**(P28 적법 기준선)이고, 채워진 서명만 본문 위·변조 검출이
+  가능하다. `signer_ip`도 신뢰 프록시(Cloud Run/GCLB) 전제다 — XFF의 **마지막** 홉을 쓴다
+  (v1.5. 첫 항목은 클라이언트가 위조할 수 있다).
 - **`GET /v1/join/requests`는 owner 전용**: `JoinApprove`(승인)가 이미 owner 전용이라 목록도
   동일 경계로 맞췄다 — trainer는 가입 요청을 볼 수 없다.
 - **P14(v2.7) 이전에 10%를 넘겨 서명된 계약**: `Contract.penalty_rate`에 0.3 같은 값이 그대로
@@ -476,9 +673,16 @@ Firestore 보안 규칙은 저장소 루트 `firestore.rules`가 소스 오브 �
   센터 유지율(P45가 언급하는 2종 정의)을 코드가 자동 구분하진 않는다 — trainer_id로 미리
   필터링된 입력을 넣으면 트레이너 유지율이, 필터링 안 하면 센터 유지율이 나오는 방식으로 by_trainer
   루프가 트레이너별로 계산한다.
-- **`GET /v1/slots?date=`는 예약이 하나라도 있는 시간대만 반환**: 센터 영업시간 모델이 없어
-  빈 시간대(0/3)를 합성할 근거가 없다. 어드민 프론트가 영업시간을 자체적으로 알고 있다면
-  빈 슬롯을 프론트에서 채워 넣어야 한다.
+- **`GET /v1/slots?date=`는 예약이 하나라도 있는 시간대만 반환**: 빈 시간대(0/3)를 서버가
+  합성하지 않는다. **v2.24부터 영업시간 모델 자체는 생겼지만**(`Policy.open_hour`/`close_hour`)
+  이 엔드포인트는 그대로다 — 클라이언트가 그 두 값으로 그리드를 그리고 빈 칸을 채운다.
+  서버 합성으로 옮기려면 응답 크기·캐시 정책을 함께 정해야 해서 미룬 것이지 근거가 없어서가
+  아니다. 두 값은 **슬롯 시작 시각이고 양끝 포함**이다(9~21 = 13칸, 마지막이 21시 시작).
+- **운영시간을 예약 생성이 강제하지 않는다**(v2.24 의도된 범위): `POST /v1/bookings`·
+  `/v1/recurrings`는 `hour 0~23`만 보고 운영시간 밖 예약을 거부하지 않는다. 강제하면 대표가
+  `close_hour`를 줄이는 순간 이미 잡힌 그 시간 예약을 **취소·이동조차 못 하게** 잠긴다
+  (정책 변경이 과거를 소급 파괴하지 않는다는 규칙 — v2.0과 같은 근거). 데스크에서 특별히
+  잡아 주는 영업시간 외 수업도 실재하는 정상 영업이다.
 - **가입 매칭(`/v1/join/match`) 대상 센터**: 요청자가 아직 어느 센터에도 연결되지 않았으면
   `DEFAULT_CENTER_ID`를 대상으로 검색한다. 진짜 멀티센터에서는 "센터 검색" UI가 지정한
   center_id를 받아야 한다(위 멀티센터 갭과 연결).

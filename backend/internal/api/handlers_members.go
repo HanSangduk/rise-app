@@ -24,7 +24,7 @@ func (h *Handlers) ListMembers(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) CreateMember(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFrom(r.Context())
 	var mem domain.Member
-	if err := decodeJSON(r, &mem); err != nil {
+	if err := decodeJSON(w, r, &mem); err != nil {
 		writeErr(w, r, err)
 		return
 	}
@@ -33,6 +33,7 @@ func (h *Handlers) CreateMember(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
+	setAccessSubject(r.Context(), saved.ID) // 접속기록 정보주체(v2.30) — 생성된 id(본문엔 없다)
 	writeJSON(w, http.StatusOK, saved)
 }
 

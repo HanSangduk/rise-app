@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -397,6 +398,91 @@ void main() {
       expect(state.error, isA<RejectedFailure>());
     });
   });
+
+  group('세션 소멸 — 조용한 return 금지, 사진은 잃지 않고 이유는 말한다(P64)', () {
+    // 셸이 떠 있는 채 세션이 비는 순간(401·로그아웃·탈퇴·재검증 미연결)에 회원이 탭한
+    // [이 사진으로 저장]은 종전엔 아무 피드백 없이 끝났다. 바이트는 그대로 두고
+    // 타입 있는 실패만 세운다 — 화면은 이 타입을 전환 중으로 그린다.
+
+    test('검토 중 세션이 비면 confirmReview는 review 바이트를 보존한 채 SessionGoneFailure를 세운다',
+        () async {
+      final container = make(captured: bytes);
+      final vm = container.read(cameraViewModelProvider.notifier);
+      await vm.capture();
+      final held = container.read(cameraViewModelProvider).review;
+      expect(held, isNotNull);
+
+      container.read(sessionProvider.notifier).clear(reason: SessionEndReason.unauthorized);
+      await vm.confirmReview();
+
+      final state = container.read(cameraViewModelProvider);
+      expect(state.error, isA<SessionGoneFailure>(), reason: '조용히 끝났다 — 이유가 없다');
+      expect(identical(state.review, held), isTrue, reason: '손에 든 사진을 잃었다');
+      expect(state.submitting, isFalse, reason: '스피너가 영원히 돌면 안 된다');
+      expect(uploader.calls, isEmpty, reason: '세션 없이 Storage로 나갔다');
+      expect(repo.lastStoragePath, isNull, reason: '세션 없이 서버로 나갔다');
+    });
+
+    test('재시도 대기 중 세션이 비면 retryPendingUpload는 pendingRetry를 보존한 채 SessionGoneFailure를 세운다',
+        () async {
+      final container = make(captured: bytes);
+      uploader.failure = const NetworkFailure('업로드 실패');
+      final vm = container.read(cameraViewModelProvider.notifier);
+      await captureAndSaveOn(vm);
+      final held = container.read(cameraViewModelProvider).pendingRetry;
+      expect(held, isNotNull);
+      final callsBefore = uploader.calls.length;
+
+      container.read(sessionProvider.notifier).clear(reason: SessionEndReason.unauthorized);
+      await vm.retryPendingUpload();
+
+      final state = container.read(cameraViewModelProvider);
+      expect(state.error, isA<SessionGoneFailure>());
+      expect(identical(state.pendingRetry, held), isTrue, reason: '재시도할 사진을 잃었다');
+      expect(state.submitting, isFalse);
+      expect(uploader.calls.length, callsBefore, reason: '세션 없이 다시 올렸다');
+    });
+
+    // 저장 왕복(스피너)이 도는 동안 화면이 내려가는 경로가 실재한다: 세션 리스너가
+    // 전체화면 라우트째 내리거나, 회원이 확인 대화상자에서 "나가기"를 고른다. 그때
+    // await 뒤의 `state =`는 상태를 갱신하는 게 아니라 **던진다** — 업로드 실패가
+    // 화면에 닿지도 못한 채 zone error로 샌다.
+    //
+    // 뮤테이션: `_persist`의 `if (!ref.mounted) return;`을 지우면 이 테스트가 죽는다.
+    test('저장 왕복 중 화면이 내려가도 조용히 끝난다 — 폐기된 ref에 쓰지 않는다', () async {
+      final container = make(captured: bytes);
+      final vm = container.read(cameraViewModelProvider.notifier);
+      await vm.capture();
+
+      final gate = Completer<void>();
+      uploader.gate = gate;
+      final saving = vm.confirmReview();
+      await Future<void>.value();
+
+      container.dispose();
+      gate.complete();
+
+      await expectLater(saving, completes);
+    });
+
+    test('세션 없이 셔터를 누르면 찍지 않고 SessionGoneFailure를 세운다', () async {
+      final container = make(captured: bytes);
+      // 뷰모델은 `myProfileProvider`를 watch한다 — 프로필 future가 **이 테스트 도중**
+      // 처음 풀리면 뷰모델이 재빌드되어 방금 세운 error가 기본 상태로 씻긴다(위 두
+      // 테스트는 `capture()`가 프로필을 기다리는 동안 그 재빌드를 지나간다). 프로필을
+      // 먼저 안착시켜 재빌드를 셔터 **앞**으로 보낸다 — 실기기의 순서와 같다(촬영
+      // 화면은 프로필이 캐시된 뒤 열린다).
+      await container.read(myProfileProvider.future);
+      container.read(sessionProvider.notifier).clear(reason: SessionEndReason.unauthorized);
+
+      await container.read(cameraViewModelProvider.notifier).capture();
+
+      final state = container.read(cameraViewModelProvider);
+      expect(state.error, isA<SessionGoneFailure>(), reason: '셔터에 반응이 없다');
+      expect(state.review, isNull, reason: '세션 없이 찍혔다');
+      expect(state.submitting, isFalse);
+    });
+  });
 }
 
 class _UploadCall {
@@ -409,12 +495,17 @@ class _FakeUploader implements BodyPhotoUploader {
   final calls = <_UploadCall>[];
   Failure? failure;
 
+  /// 업로드를 **왕복 중간에 붙잡아 두는** 문. 화면이 내려가는 순간을 그 사이에
+  /// 끼워 넣으려면 실제 네트워크처럼 아직 안 끝난 구간이 있어야 한다.
+  Completer<void>? gate;
+
   @override
   Future<Result<String>> upload({
     required String storagePath,
     required Uint8List bytes,
   }) async {
     calls.add(_UploadCall(storagePath, bytes));
+    await gate?.future;
     final f = failure;
     return f == null ? Ok(storagePath) : Err(f);
   }

@@ -15,7 +15,9 @@ import 'package:rise_member/core/widgets/rise_chip.dart';
 import 'package:rise_member/features/bodycheck/domain/bodycheck_models.dart';
 import 'package:rise_member/features/records/domain/records_models.dart'
     as records;
+import 'package:rise_member/features/bodycheck/presentation/widgets/grid_overlay.dart';
 import 'package:rise_member/features/records/presentation/widgets/body_photo_viewer.dart';
+import 'package:rise_member/features/records/presentation/widgets/photo_measure_grid.dart';
 
 /// 체형 분석 타임라인 — 포즈 칩으로 볼 포즈를 고르고, **날짜 칩으로 「기준」을 고른 뒤
 /// 아래 스크러버로 「비교」쪽을 날짜순으로 훑는다.**
@@ -95,6 +97,19 @@ class _BodyPhotoTimelineCardState extends State<BodyPhotoTimelineCard> {
   /// 오른쪽 「비교」 — **스크러버만** 바꾼다. 첫 진입은 마지막 = 최신 사진.
   late int _compareIndex;
 
+  /// 계측 격자 표시(P46). 기본 **켜짐** — 이 화면의 목적이 "얼마나 달라졌나"를 재는
+  /// 것이고, 눈금 없는 두 사진은 그 질문에 답하지 못한다. 사진 자체를 보고 싶을 때
+  /// 끌 수 있게 토글을 준다.
+  bool _grid = true;
+
+  /// 눈금 촘촘함 — 타일이 작아 기본은 성김(9×12). 뷰어에서 확대해 볼 땐 촘촘한 쪽이 낫다.
+  GridDensity _density = GridDensity.coarse;
+
+  /// **두 사진이 공유하는** 가로 기준선(0~1). 기준 사진의 어깨에 맞춰 두면 비교
+  /// 사진에서 그 선이 어깨 위·아래 어디에 걸리는지가 곧 변화량이다.
+  /// 사진마다 따로 두지 않는 이유는 [MeasureGridPhoto.refLine] 주석 참조.
+  double _refLine = 0.42;
+
   @override
   void initState() {
     super.initState();
@@ -162,7 +177,7 @@ class _BodyPhotoTimelineCardState extends State<BodyPhotoTimelineCard> {
         children: [
           RiseCardHeader(
             title: '체형 분석 타임라인',
-            trailing: RiseBadge(poseLabel, variant: RiseBadgeVariant.red),
+            trailing: RiseBadge(poseLabel, variant: RiseBadgeVariant.brand),
           ),
           // 포즈 칩 — 조회에 실패했을 땐 띄우지 않는다. 전부 "0장"으로 보여서
           // 사진이 없는 것처럼 읽히고, 눌러 봐야 같은 실패 문구만 반복된다.
@@ -198,11 +213,17 @@ class _BodyPhotoTimelineCardState extends State<BodyPhotoTimelineCard> {
               child: Text(
                 // **"촬영 탭"은 없다.** `app_shell.dart`가 명시한다 — *"촬영은 탭이
                 // 아니다(P21)"*. 탭은 4개(홈·예약·기록·마이)이고 촬영은 그 사이의
-                // 빨간 원 버튼이라 **선택 상태를 갖지 않는다.** 없는 탭을 찾아
+                // 원형 버튼이라 **선택 상태를 갖지 않는다.** 없는 탭을 찾아
                 // 하단바를 훑게 만드는 안내는 안 하느니만 못하다.
+                //
+                // **색으로 가리키지 않는다**(P56 M4). 종전 문구는 "빨간 버튼"이었는데
+                // P54가 브랜드를 네이비로 되돌려 그 버튼은 `AppColors.brand`다 — 첫 사용
+                // 순간의 유일한 길안내가 없는 색을 가리키고 있었다. 버튼 아래 라벨
+                // "촬영"(app_shell `_CameraNavItem`)으로 가리키면 색이 또 바뀌어도 참이다.
+                // (촬영 화면의 "빨간 선"은 참이다 — 크로스헤어 `camCrosshair`는 그대로.)
                 widget.album.isEmpty
-                    ? '아직 촬영한 사진이 없어요 — 아래 가운데 빨간 버튼으로 첫 사진을 남겨보세요'
-                    : '${PoseSpec.labelFor(_pose, sequence: widget.poses)} 사진은 아직 없어요 — 위에서 다른 포즈를 고르거나 아래 가운데 빨간 버튼으로 남겨보세요',
+                    ? '아직 촬영한 사진이 없어요 — 아래 가운데 촬영 버튼으로 첫 사진을 남겨보세요'
+                    : '${PoseSpec.labelFor(_pose, sequence: widget.poses)} 사진은 아직 없어요 — 위에서 다른 포즈를 고르거나 아래 가운데 촬영 버튼으로 남겨보세요',
                 style: const TextStyle(
                   fontSize: 11.5,
                   color: AppColors.muted,
@@ -249,32 +270,53 @@ class _BodyPhotoTimelineCardState extends State<BodyPhotoTimelineCard> {
               ],
             ),
             const SizedBox(height: 8),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: _PhotoTile(
-                    key: bodyPhotoTileKey(entries[baseIndex]),
-                    entry: entries[baseIndex],
-                    role: '기준',
-                    showYear: showYear,
-                    poseLabel: poseLabel,
-                    onDeleted: widget.onPhotoDeleted,
+            // 눈금 컨트롤 — 두 사진에 **같은 값**이 걸린다(비교의 전제).
+            _GridControls(
+              on: _grid,
+              density: _density,
+              onToggle: () => setState(() => _grid = !_grid),
+              onDensity: () => setState(() => _density = _density.next),
+            ),
+            const SizedBox(height: 6),
+            // 기준선 드래그는 **두 타일에 걸쳐** 동작한다 — 한쪽에서 어깨에 맞추면
+            // 반대쪽에도 같은 높이로 그어진다. 그래서 제스처를 Row 전체에 건다.
+            _RefLineDragArea(
+              enabled: _grid,
+              value: _refLine,
+              onChanged: (v) => setState(() => _refLine = v),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: _PhotoTile(
+                      key: bodyPhotoTileKey(entries[baseIndex]),
+                      entry: entries[baseIndex],
+                      role: '기준',
+                      showYear: showYear,
+                      poseLabel: poseLabel,
+                      onDeleted: widget.onPhotoDeleted,
+                      showGrid: _grid,
+                      gridDensity: _density,
+                      refLine: _grid ? _refLine : null,
+                    ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: _PhotoTile(
-                    key: bodyPhotoTileKey(entries[compareIndex]),
-                    entry: entries[compareIndex],
-                    role: '비교',
-                    highlighted: true,
-                    showYear: showYear,
-                    poseLabel: poseLabel,
-                    onDeleted: widget.onPhotoDeleted,
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: _PhotoTile(
+                      key: bodyPhotoTileKey(entries[compareIndex]),
+                      entry: entries[compareIndex],
+                      role: '비교',
+                      highlighted: true,
+                      showYear: showYear,
+                      poseLabel: poseLabel,
+                      onDeleted: widget.onPhotoDeleted,
+                      showGrid: _grid,
+                      gridDensity: _density,
+                      refLine: _grid ? _refLine : null,
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
             _DateScrubber(
               entries: entries,
@@ -293,16 +335,20 @@ class _BodyPhotoTimelineCardState extends State<BodyPhotoTimelineCard> {
           //
           // 문구도 두 군데가 사실이 아니었다:
           //  · "자동 비교" — 회원이 손으로 고른다.
-          //  · "코치가 그리드 눈금으로" — 저장 파일에 격자가 없다. `takePicture()`가
-          //    카메라 원본 JPEG을 그대로 주고 격자는 프리뷰 **위에** 얹힌 CustomPaint다.
-          //    어드민 뷰어(BodyPhotoLightbox)도 맨 `<img>`다.
+          //  · "코치가 그리드 눈금으로" — 저장 파일에 격자가 없었다. `takePicture()`가
+          //    카메라 원본 JPEG을 그대로 주고 격자는 프리뷰 **위에** 얹힌 CustomPaint라,
+          //    다 찍고 나면 눈금이 사라졌다. **P46에서 닫았다**: 파일에 굽지 않고
+          //    표시할 때 두 사진에 같은 눈금을 얹는다([MeasureGridPhoto] — 굽지 않는
+          //    근거는 그 클래스 주석). 어드민 뷰어(BodyPhotoLightbox)는 여전히 맨
+          //    `<img>`라 격자가 없다(후속).
           //
           // 아래 문구는 이 화면에서 가장 중요한 한 줄이다 — 회원이 눈으로 보는 크기
           // 차이의 상당 부분이 **몸이 아니라 촬영 거리**에서 온다(2.5m에서 20cm 앞으로
           // 서면 8.7% 커진다. 한 달치 실제 변화는 5% 남짓이다). 이걸 말하지 않으면
           // 화면이 조용히 과장한다.
           const Text(
-            '촬영 거리·폰 높이가 매번 조금씩 달라 크기도 달라 보여요 · 그래서 겹치지 않고 나란히 둬요',
+            '촬영 거리·폰 높이가 매번 조금씩 달라 크기도 달라 보여요 · 그래서 겹치지 않고 나란히 둬요\n'
+            '눈금은 사진에 남지 않고 볼 때만 그려요 — 원본은 그대로예요',
             style: AppTypography.note,
           ),
         ],
@@ -328,7 +374,11 @@ class _BodyPhotoTimelineCardState extends State<BodyPhotoTimelineCard> {
     if (baseIndex == compareIndex) {
       text = '기준과 같은 사진이에요 — 손잡이를 옮기면 다른 날짜와 비교해요';
     } else {
-      final days = compare.difference(base).inDays;
+      // 달력 날짜 차이 — UTC 자정으로 옮겨 뺀다(hold_rules.durationDays와 같은 이유: 기기
+      // 서머타임 전환일을 낀 하루는 23시간이라 `inDays`가 하루를 흘린다, P73).
+      final days = DateTime.utc(compare.year, compare.month, compare.day)
+          .difference(DateTime.utc(base.year, base.month, base.day))
+          .inDays;
       // 과거로 훑는 것도 정당한 행동이라 "뒤"만 말하면 거짓이 된다.
       final gap = days >= 0 ? '$days일 뒤' : '${-days}일 전';
       text =
@@ -387,11 +437,11 @@ class _DateScrubber extends StatelessWidget {
         SliderTheme(
           data: SliderTheme.of(context).copyWith(
             trackHeight: 4,
-            activeTrackColor: AppColors.red,
+            activeTrackColor: AppColors.brand,
             inactiveTrackColor: AppColors.trackBg,
-            thumbColor: AppColors.red,
-            overlayColor: AppColors.redLight,
-            activeTickMarkColor: AppColors.redBorder,
+            thumbColor: AppColors.brand,
+            overlayColor: AppColors.brandLight,
+            activeTickMarkColor: AppColors.brandBorder,
             inactiveTickMarkColor: AppColors.line,
             thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 10),
             overlayShape: const RoundSliderOverlayShape(overlayRadius: 22),
@@ -503,6 +553,91 @@ String _shortDate(DateTime d, {bool withYear = false}) =>
 Key bodyPhotoTileKey(BodyPhotoEntry entry) =>
     ValueKey('body-photo-tile-${entry.id}');
 
+/// 눈금 컨트롤 — 켜기/끄기 + 촘촘함. 두 사진에 같은 값이 걸리므로 컨트롤도 하나다.
+class _GridControls extends StatelessWidget {
+  const _GridControls({
+    required this.on,
+    required this.density,
+    required this.onToggle,
+    required this.onDensity,
+  });
+
+  final bool on;
+  final GridDensity density;
+  final VoidCallback onToggle;
+  final VoidCallback onDensity;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        RiseChip(label: on ? '눈금 켜짐' : '눈금 꺼짐', selected: on, onTap: onToggle),
+        if (on) ...[
+          const SizedBox(width: 4),
+          RiseChip(label: density.label, selected: false, onTap: onDensity),
+        ],
+        const Spacer(),
+        if (on)
+          const Flexible(
+            child: Text(
+              '빨간 선을 끌어 맞춰보세요',
+              textAlign: TextAlign.end,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: AppTypography.note,
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+/// 기준선 드래그 영역 — 두 타일을 함께 감싼다.
+///
+/// 타일 **안**에 제스처를 두지 않는 이유: 그러면 왼쪽에서 끈 선과 오른쪽에서 끈 선이
+/// 따로 놀아 눈금자가 두 개가 된다. 여기서 한 번 받아 두 사진에 같은 값을 내려보낸다.
+/// 세로 드래그만 가로챈다 — 탭(확대)과 가로 스크롤은 그대로 통과한다.
+class _RefLineDragArea extends StatefulWidget {
+  const _RefLineDragArea({
+    required this.enabled,
+    required this.value,
+    required this.onChanged,
+    required this.child,
+  });
+
+  final bool enabled;
+  final double value;
+  final ValueChanged<double> onChanged;
+  final Widget child;
+
+  @override
+  State<_RefLineDragArea> createState() => _RefLineDragAreaState();
+}
+
+class _RefLineDragAreaState extends State<_RefLineDragArea> {
+  double? _height;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.enabled) return widget.child;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        return GestureDetector(
+          // 타일 탭(뷰어 열기)을 막지 않도록 **세로 드래그만** 가져간다.
+          behavior: HitTestBehavior.translucent,
+          onVerticalDragStart: (d) => _height = context.size?.height,
+          onVerticalDragUpdate: (d) {
+            final h = _height ?? context.size?.height;
+            if (h == null || h <= 0) return;
+            widget.onChanged((widget.value + d.delta.dy / h).clamp(0.02, 0.98));
+          },
+          child: widget.child,
+        );
+      },
+    );
+  }
+}
+
 class _PhotoTile extends ConsumerStatefulWidget {
   const _PhotoTile({
     super.key,
@@ -512,7 +647,17 @@ class _PhotoTile extends ConsumerStatefulWidget {
     required this.poseLabel,
     required this.onDeleted,
     this.highlighted = false,
+    this.showGrid = false,
+    this.gridDensity = GridDensity.coarse,
+    this.refLine,
   });
+
+  /// 계측 격자 표시 여부 — 두 타일이 **같은 값**을 받는다(비교의 전제).
+  final bool showGrid;
+  final GridDensity gridDensity;
+
+  /// 두 사진이 공유하는 가로 기준선(0~1). 회원이 끌어 옮긴다.
+  final double? refLine;
 
   final BodyPhotoEntry entry;
 
@@ -594,9 +739,9 @@ class _PhotoTileState extends ConsumerState<_PhotoTile> {
               // **띠는 몸의 변화로 오해될 수 없다** — 이게 `contain`을 고르는 진짜
               // 이유다. `cover`는 비율이 다른 두 사진을 서로 다르게 잘라내서
               // 그 자체로 없는 차이를 만든다.
-              color: widget.highlighted ? AppColors.redLight : AppColors.chipBg,
+              color: widget.highlighted ? AppColors.brandLight : AppColors.chipBg,
               border: widget.highlighted
-                  ? Border.all(color: AppColors.redBorder)
+                  ? Border.all(color: AppColors.brandBorder)
                   : null,
               borderRadius: BorderRadius.circular(AppRadius.chip),
             ),
@@ -650,13 +795,15 @@ class _PhotoTileState extends ConsumerState<_PhotoTile> {
               const SizedBox(height: 4),
               InkWell(
                 onTap: _load,
+                // 사진 로드 실패에서 빠져나가는 유일한 경로다 — 히트 영역을
+                // 투명 패딩으로만 넓힌다(시각 크기 무변화, P54).
                 child: const Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                  padding: EdgeInsets.symmetric(horizontal: 8, vertical: 13),
                   child: Text(
                     '다시 시도',
                     style: TextStyle(
                       fontSize: 10.5,
-                      color: AppColors.red,
+                      color: AppColors.brand,
                       fontWeight: FontWeight.w700,
                     ),
                   ),
@@ -689,19 +836,27 @@ class _PhotoTileState extends ConsumerState<_PhotoTile> {
         poseLabel: widget.poseLabel,
         heroTag: _heroTag,
         onDeleted: widget.onDeleted,
+        // 뷰어도 같은 눈금으로 연다 — 타일에서 맞춰 둔 기준선이 확대하면
+        // 사라진다면, 정작 자세히 볼 때 잴 것이 없어진다.
+        showGrid: widget.showGrid,
+        gridDensity: widget.gridDensity,
+        refLine: widget.refLine,
       ),
       child: Stack(
         fit: StackFit.expand,
         children: [
           Hero(
             tag: _heroTag,
-            child: Image.memory(
-              bytes,
-              fit: BoxFit.contain,
+            // 격자는 이미지 실영역에만 올라간다(레터박스 제외) — 눈금이 사진 밖으로
+            // 새면 위치가 어긋나 비교가 틀린다.
+            child: MeasureGridPhoto(
+              bytes: bytes,
+              showGrid: widget.showGrid,
+              density: widget.gridDensity,
+              refLine: widget.refLine,
               // 디코드 해상도 제한 — 타일이 172dp 높이라 원본 해상도가 필요 없다.
               // (캐시가 든 건 원본 JPEG 바이트 전부라 이건 디코드 쪽만 아낀다.)
               cacheWidth: 720,
-              gaplessPlayback: true,
             ),
           ),
           // 어느 쪽이 기준인지 사진 위에서 바로 읽혀야 한다 — 눈은 사진을 보지
@@ -713,7 +868,7 @@ class _PhotoTileState extends ConsumerState<_PhotoTile> {
               child: _pill(
                 widget.role!,
                 background: widget.highlighted
-                    ? AppColors.red
+                    ? AppColors.brand
                     : Colors.black.withValues(alpha: 0.55),
               ),
             ),
@@ -781,7 +936,7 @@ class _PhotoTileState extends ConsumerState<_PhotoTile> {
         label,
         style: TextStyle(
           fontSize: 10.5,
-          color: widget.highlighted ? AppColors.red : AppColors.muted,
+          color: widget.highlighted ? AppColors.brand : AppColors.muted,
         ),
       ),
     ],

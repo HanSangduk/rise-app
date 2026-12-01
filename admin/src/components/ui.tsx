@@ -13,14 +13,18 @@ import {
   type ThHTMLAttributes,
   useEffect,
 } from "react";
-import { Loader2, X } from "lucide-react";
+import { Loader2, RotateCw, X } from "lucide-react";
 import { cn } from "@/lib/cn";
 
 type Variant = "default" | "outline" | "ghost" | "danger";
 type Size = "sm" | "md";
 
 const variants: Record<Variant, string> = {
-  default: "bg-brand text-white hover:bg-brand-2",
+  // 다크 UI의 기본(primary) 버튼은 **밝은 면 + 어두운 글자**다(P54). 종전 로즈는
+  // 어두워서 흰 글자를 받았지만, 브랜드 네이비 원색(`brand-2`)을 면으로 쓰면 패널
+  // 대비가 2.05:1이라 버튼이 배경에 묻힌다. 밝은 `brand`를 면으로 쓰고 글자를
+  // 배경색으로 뒤집으면 면 6.64:1 · 글자 7.14:1로 둘 다 선다.
+  default: "bg-brand text-bg hover:bg-brand-2 hover:text-white",
   outline: "border border-line bg-panel-2 text-ink hover:border-muted",
   ghost: "bg-transparent text-muted hover:bg-panel-2 hover:text-ink",
   danger: "bg-danger text-white hover:opacity-90",
@@ -138,11 +142,25 @@ export function EmptyState({ children }: { children: ReactNode }) {
   );
 }
 
-export function ErrorState({ error }: { error: unknown }) {
+// 조회 실패 패널. onRetry를 주면 "다시 시도" 버튼이 함께 뜬다.
+//
+// 버튼이 필요한 이유: 문구는 여러 곳에서 "새로고침 후 다시 시도"라고 말하는데 정작 누를 것이
+// 하나도 없었다. 대표는 F5나 브라우저 새로고침 아이콘을 안내 없이 떠올리지 못하고, 설령
+// 새로고침해도 화면 전체가 다시 그려져 보고 있던 자리를 잃는다 — 실패한 조회 하나만 다시
+// 부르는 게 맞다. 같은 판단을 이미 BodyPhotoLightbox가 하고 있어(network 실패에만 재시도
+// 버튼) 그 패턴을 공용 컴포넌트로 올린 것이다.
+//
+// onRetry는 선택값이다: 되돌릴 방법이 정말 없는 자리(권한 없음 등)에 죽은 버튼을 만들지 않는다.
+export function ErrorState({ error, onRetry }: { error: unknown; onRetry?: () => void }) {
   const msg = error instanceof Error ? error.message : String(error);
   return (
-    <div className="rounded-xl border border-dashed border-danger/40 py-10 text-center text-sm text-danger">
-      오류: {msg}
+    <div className="rounded-xl border border-dashed border-danger/40 px-4 py-10 text-center text-sm text-danger">
+      <p className="leading-relaxed">{msg}</p>
+      {onRetry && (
+        <Button variant="outline" size="sm" className="mt-3" onClick={onRetry}>
+          <RotateCw className="h-3 w-3" /> 다시 시도
+        </Button>
+      )}
     </div>
   );
 }
@@ -227,27 +245,38 @@ export function Modal({
   title,
   children,
   wide,
+  closeDisabled,
 }: {
   open: boolean;
   onClose: () => void;
   title: string;
   children: ReactNode;
   wide?: boolean;
+  /**
+   * 되돌릴 수 없는 요청이 서버로 가는 중 — 닫기 경로(배경 클릭·ESC·×)를 전부 막는다.
+   *
+   * 왜 필요했나: 확인 창들은 실행 버튼만 isPending으로 잠그고 닫기는 열어뒀는데, 요청이 도는
+   * 사이에 창을 닫으면 컴포넌트가 언마운트돼 mutate-레벨 onSuccess가 떨어지지 않는다 —
+   * 서버에서는 처리됐는데 화면은 아무 말도 하지 않고, 사람은 같은 동작을 다시 누른다
+   * (JoinRequests.tsx 승인·거절 창). onClose를 호출부에서 가드해도 ×는 눌리는 것처럼 보이므로
+   * 여기서 시각적으로도 잠근다 — 잠긴 것을 잠긴 것처럼 보이게 하는 게 이 prop의 몫이다.
+   */
+  closeDisabled?: boolean;
 }) {
   // ESC로 닫기(접근성) — 훅은 조건부 return보다 앞에 있어야 하므로 open 가드는 리스너 안에서.
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !closeDisabled) onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  }, [open, onClose, closeDisabled]);
   if (!open) return null;
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
-      onClick={onClose}
+      onClick={closeDisabled ? undefined : onClose}
       role="presentation"
     >
       <div
@@ -264,7 +293,8 @@ export function Modal({
           <h3 className="text-sm font-bold">{title}</h3>
           <button
             onClick={onClose}
-            className="rounded-lg p-1 text-muted transition hover:bg-panel-2 hover:text-ink"
+            disabled={closeDisabled}
+            className="rounded-lg p-1 text-muted transition hover:bg-panel-2 hover:text-ink disabled:pointer-events-none disabled:opacity-40"
             aria-label="닫기"
           >
             <X className="h-4 w-4" />

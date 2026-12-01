@@ -17,7 +17,7 @@ func (h *Handlers) ListWorkoutLogs(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) CreateWorkoutLog(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFrom(r.Context())
 	var req WorkoutLogCreateRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, r, err)
 		return
 	}
@@ -26,5 +26,6 @@ func (h *Handlers) CreateWorkoutLog(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
+	setAccessSubject(r.Context(), wl.MemberID) // 접속기록 정보주체(v2.30)
 	writeJSON(w, http.StatusOK, wl)
 }

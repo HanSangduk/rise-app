@@ -16,8 +16,9 @@ import (
 // (설계00 자문자답 라운드2 Q2·Q3). 키는 대부분 "centerID/id" 합성키로 센터 경계를 흉내낸다 —
 // Firestore가 collection 경로(centers/{centerID}/...)로 자연히 나누는 것과 동등한 격리다.
 type Memory struct {
-	mu  sync.RWMutex
-	seq int
+	mu   sync.RWMutex
+	idem map[string]*idempotencyRecord // 멱등 키(v2.40)
+	seq  int
 
 	userIndex  map[string]*UserIndex         // key: uid
 	joinReqs   map[string]*JoinRequest       // key: id (CenterID는 구조체 필드로 보유)
@@ -37,6 +38,10 @@ type Memory struct {
 	checkins   map[string]*CheckinRecord     // key: center/booking-{bookingID} — 예약당 1건 upsert(멱등)
 	policies   map[string]*domain.Policy     // key: centerID
 	businesses map[string]*domain.Business   // key: centerID (v2.13 법정 고지 기재사항)
+	facilities map[string]*domain.Facility   // key: centerID (P42 시설 신고 상태)
+	checkinQRs map[string]*domain.CheckinQR  // key: centerID (P49 데스크 체크인 QR 토큰 — 센터 비밀)
+	centers    map[string]*domain.Center     // key: centerID (멀티센터 Phase A 센터 신원)
+	consults   map[string]*ConsultRequest    // key: centerID/id (재등록/상담 요청, v2.20)
 	workouts   map[string]*domain.WorkoutLog // key: centerID/id (v1.4 수업 기록)
 }
 
@@ -61,6 +66,10 @@ func NewMemory() *Memory {
 		checkins:   map[string]*CheckinRecord{},
 		policies:   map[string]*domain.Policy{},
 		businesses: map[string]*domain.Business{},
+		facilities: map[string]*domain.Facility{},
+		checkinQRs: map[string]*domain.CheckinQR{},
+		centers:    map[string]*domain.Center{},
+		consults:   map[string]*ConsultRequest{},
 		workouts:   map[string]*domain.WorkoutLog{},
 	}
 }
@@ -95,7 +104,7 @@ func (m *Memory) ListWorkoutLogs(_ context.Context, centerID, memberID string) (
 		}
 		out = append(out, *wl)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Date > out[j].Date }) // 최신 먼저
+	sortWorkoutLogs(out) // 최신 먼저, 같은 날은 ID(order.go)
 	return out, nil
 }
 
@@ -229,6 +238,70 @@ func (m *Memory) UpdateJoinRequest(_ context.Context, jr *JoinRequest) error {
 	return nil
 }
 
+// ---- 재등록/상담 요청(계약 v2.20, P42) ----
+
+func (m *Memory) CreateConsultRequest(_ context.Context, centerID string, cr *ConsultRequest) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cr.ID == "" {
+		cr.ID = m.nextID("creq")
+	}
+	if cr.CreatedAt.IsZero() {
+		cr.CreatedAt = time.Now().UTC()
+	}
+	if cr.Status == "" {
+		cr.Status = ConsultPending
+	}
+	cp := *cr
+	m.consults[scoped(centerID, cr.ID)] = &cp
+	return cr.ID, nil
+}
+
+func (m *Memory) GetConsultRequest(_ context.Context, centerID, id string) (*ConsultRequest, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if cr, ok := m.consults[scoped(centerID, id)]; ok {
+		cp := *cr
+		return &cp, nil
+	}
+	return nil, ErrNotFound
+}
+
+func (m *Memory) UpdateConsultRequest(_ context.Context, centerID string, cr *ConsultRequest) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.consults[scoped(centerID, cr.ID)]; !ok {
+		return ErrNotFound
+	}
+	cp := *cr
+	m.consults[scoped(centerID, cr.ID)] = &cp
+	return nil
+}
+
+func (m *Memory) ListConsultRequests(_ context.Context, centerID, memberID string) ([]ConsultRequest, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := []ConsultRequest{}
+	prefix := centerID + "/"
+	for key, cr := range m.consults {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		if memberID != "" && cr.MemberID != memberID {
+			continue
+		}
+		out = append(out, *cr)
+	}
+	// 오래 기다린 요청이 위로(데스크 큐) — 동률은 ID로 안정화(Firestore 구현과 같은 규약).
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
 func (m *Memory) ListJoinRequests(_ context.Context, centerID string) ([]JoinRequest, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -238,8 +311,45 @@ func (m *Memory) ListJoinRequests(_ context.Context, centerID string) ([]JoinReq
 			out = append(out, *jr)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) }) // 최신 먼저
+	sortJoinRequestsNewest(out) // 최신 먼저, 동률은 ID(order.go)
 	return out, nil
+}
+
+// ListJoinRequestsByUID — 신청자 본인의 요청(센터 무관, v2.34). 계약·근거는 Store 인터페이스 주석.
+// joinReqs는 최상위 맵이라 uid 필드로만 좁힌다(DeleteJoinRequestsByUID와 같은 규칙).
+func (m *Memory) ListJoinRequestsByUID(_ context.Context, uid string) ([]JoinRequest, error) {
+	out := []JoinRequest{}
+	if uid == "" {
+		return out, nil // 빈 uid의 레거시 문서를 남의 대기 상태로 되돌려주지 않는다
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, jr := range m.joinReqs {
+		if jr.UID == uid {
+			out = append(out, *jr)
+		}
+	}
+	sortJoinRequestsNewest(out) // 최신 먼저, 동률은 ID(order.go)
+	return out, nil
+}
+
+// DeleteJoinRequestsByUID — 회원탈퇴의 가입 요청 파기(P53). 계약·근거는 Store 인터페이스 주석.
+// joinReqs는 최상위 맵이라(센터 접두어 없음) uid 필드로만 좁힌다 — Firestore의 `uid ==` 쿼리와
+// 같은 규칙이다.
+func (m *Memory) DeleteJoinRequestsByUID(_ context.Context, uid string) (int, error) {
+	if uid == "" {
+		return 0, nil // 빈 uid의 문서까지 쓸어가지 않는다(Firestore 구현과 같은 가드)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for key, jr := range m.joinReqs {
+		if jr.UID == uid {
+			delete(m.joinReqs, key)
+			n++
+		}
+	}
+	return n, nil
 }
 
 // ---- 회원 ----
@@ -262,7 +372,7 @@ func (m *Memory) ListMembers(_ context.Context, centerID, trainerID, q string) (
 		}
 		out = append(out, *mem)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	sortMembersByName(out) // 동명이인은 ID(order.go)
 	return out, nil
 }
 
@@ -342,6 +452,14 @@ func (m *Memory) PurgeMemberPersonalData(_ context.Context, centerID string, ano
 			c.Recurrings++
 		}
 	}
+	// 재등록/상담 요청(P53) — 회원이 남긴 자유 서술 메모를 품는다. Firestore 쪽 스윕 목록의
+	// consult_requests와 짝이다(둘이 어긋나면 로컬에선 지워지고 운영에선 남는다).
+	for key, cr := range m.consults {
+		if strings.HasPrefix(key, prefix) && cr.MemberID == memberID {
+			delete(m.consults, key)
+			c.ConsultRequests++
+		}
+	}
 
 	// 가명화된 회원 문서는 **마지막에** 쓴다(순서 규약 — Store 인터페이스 주석).
 	cp := *anonymized
@@ -389,7 +507,7 @@ func (m *Memory) listLedgerLocked(centerID, memberID, passID string) []domain.Le
 		}
 		out = append(out, *e)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].At.After(out[j].At) }) // 최신 먼저
+	sortLedgerNewest(out) // 최신 먼저, 동률은 ID(order.go)
 	return out
 }
 
@@ -666,7 +784,7 @@ func (m *Memory) ListBookingsByMember(_ context.Context, centerID, memberID stri
 			out = append(out, *b)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].SlotKey < out[j].SlotKey })
+	sortBookingsBySlot(out) // 같은 슬롯은 ID(order.go)
 	return out, nil
 }
 
@@ -680,7 +798,7 @@ func (m *Memory) ListBookings(_ context.Context, centerID string) ([]domain.Book
 			out = append(out, *b)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].SlotKey < out[j].SlotKey })
+	sortBookingsBySlot(out) // 같은 슬롯은 ID(order.go)
 	return out, nil
 }
 
@@ -925,7 +1043,7 @@ func (m *Memory) ListStaff(_ context.Context, centerID string) ([]domain.Staff, 
 			out = append(out, cp)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	sortStaffByName(out) // 동명이인은 UID(order.go)
 	return out, nil
 }
 
@@ -996,6 +1114,34 @@ func (m *Memory) ListPayments(_ context.Context, centerID string) ([]domain.Paym
 	out := []domain.Payment{}
 	for key, p := range m.payments {
 		if strings.HasPrefix(key, prefix) {
+			out = append(out, *p)
+		}
+	}
+	sortByDocID(out, paymentDocID) // order.go — Firestore와 같은 규칙
+	return out, nil
+}
+
+func (m *Memory) ListPaymentsByMember(_ context.Context, centerID, memberID string) ([]domain.Payment, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	prefix := centerID + "/"
+	out := []domain.Payment{}
+	for key, p := range m.payments {
+		if strings.HasPrefix(key, prefix) && p.MemberID == memberID {
+			out = append(out, *p)
+		}
+	}
+	sortByDocID(out, paymentDocID) // order.go — Firestore와 같은 규칙
+	return out, nil
+}
+
+func (m *Memory) ListPaymentsByPass(_ context.Context, centerID, passID string) ([]domain.Payment, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	prefix := centerID + "/"
+	out := []domain.Payment{}
+	for key, p := range m.payments {
+		if strings.HasPrefix(key, prefix) && p.PassID == passID {
 			out = append(out, *p)
 		}
 	}
@@ -1119,6 +1265,8 @@ func (m *Memory) CreateBodyPhoto(_ context.Context, centerID string, bp *domain.
 	defer m.mu.Unlock()
 	if bp.ID == "" {
 		bp.ID = m.nextID("photo")
+	} else if _, ok := m.photos[scoped(centerID, bp.ID)]; ok {
+		return "", ErrAlreadyExists // 호출자가 정한 ID는 "없을 때만 생성"(Firestore Create와 같은 규칙, P76)
 	}
 	cp := *bp
 	m.photos[scoped(centerID, bp.ID)] = &cp
@@ -1190,7 +1338,7 @@ func (m *Memory) ListBodyPhotos(_ context.Context, centerID, memberID string) ([
 			out = append(out, *bp)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Date > out[j].Date })
+	sortBodyPhotos(out) // 최신 먼저, 같은 날은 ID(order.go)
 	return out, nil
 }
 
@@ -1261,6 +1409,53 @@ func (m *Memory) SaveCheckinRecord(_ context.Context, centerID string, c *Checki
 	return nil
 }
 
+// ---- 센터 신원(멀티센터 Phase A) ----
+
+// GetCenter — 미등록이면 빈 값(Firestore 구현과 같은 규약 — 읽기가 상태를 만들지 않는다).
+//
+// 등록된 값은 읽기 시점에 Normalize한다(v2.37, P73 — Firestore 구현·GetPolicy/GetBusiness/
+// GetFacility/GetCheckinQR와 같은 규약). 종전엔 Center만 저장값을 그대로 돌려줘, 빈 status
+// 문서(손편집·구버전)가 Memory에선 ""로, 운영에선 "active"로 다르게 관측됐다. ID는 맵 키가
+// 진실이라 Normalize 뒤에 되돌린다(Firestore가 문서 키를 되돌리는 것과 같은 순서).
+func (m *Memory) GetCenter(_ context.Context, centerID string) (*domain.Center, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if c, ok := m.centers[centerID]; ok {
+		cp := *c
+		cp.Normalize()
+		cp.ID = centerID
+		return &cp, nil
+	}
+	return &domain.Center{ID: centerID}, nil
+}
+
+func (m *Memory) SaveCenter(_ context.Context, c *domain.Center) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cp := *c
+	m.centers[c.ID] = &cp
+	return nil
+}
+
+// ListCenters — 신원이 등록된 센터만, ID 오름차순(Firestore 구현과 같은 규약 — 정책만 있는
+// 유령 센터는 오르지 않는다).
+func (m *Memory) ListCenters(_ context.Context) ([]domain.Center, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []domain.Center{}
+	for id, c := range m.centers {
+		if c.Name == "" {
+			continue
+		}
+		cp := *c
+		cp.Normalize()
+		cp.ID = id // 키 원문이 계약(GetCenter와 같은 순서)
+		out = append(out, cp)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
 // ---- 센터 정책 ----
 
 // GetPolicy — 최초 조회 시 DefaultPolicy()를 지연 시딩한다(센터 생성 API가 없는 v1의 부트스트랩,
@@ -1308,6 +1503,104 @@ func (m *Memory) SaveBusiness(_ context.Context, centerID string, b *domain.Busi
 	defer m.mu.Unlock()
 	cp := *b
 	m.businesses[centerID] = &cp
+	return nil
+}
+
+// ---- 시설 신고 상태(체육시설업, P42) ----
+
+// GetFacility — 미선언이면 기본값(report_status="unknown", ErrNotFound 아님 — GetBusiness와
+// 같은 "읽기가 문서를 만들지 않는다" 규약). Normalize를 읽기에 태워 구 문서·손편집 값도
+// 늘 3값 중 하나로 나간다(Firestore 구현과 같은 읽기 규약).
+func (m *Memory) GetFacility(_ context.Context, centerID string) (*domain.Facility, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if f, ok := m.facilities[centerID]; ok {
+		cp := *f
+		cp.Normalize()
+		return &cp, nil
+	}
+	return &domain.Facility{ReportStatus: domain.FacilityStatusUnknown}, nil
+}
+
+func (m *Memory) SaveFacility(_ context.Context, centerID string, f *domain.Facility) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cp := *f
+	m.facilities[centerID] = &cp
+	return nil
+}
+
+// ---- 데스크 체크인 QR 토큰(센터 비밀, P49) ----
+
+// GetCheckinQR — 미발급이면 빈 값(ErrNotFound 아님 — GetFacility와 같은 "읽기가 문서를 만들지
+// 않는다" 규약). Normalize를 읽기에 태워 손편집 공백이 바이트 비교를 깨지 않게 한다
+// (Firestore 구현과 같은 읽기 규약).
+func (m *Memory) GetCheckinQR(_ context.Context, centerID string) (*domain.CheckinQR, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if q, ok := m.checkinQRs[centerID]; ok {
+		cp := *q
+		cp.Normalize()
+		return &cp, nil
+	}
+	return &domain.CheckinQR{}, nil
+}
+
+// SaveCheckinQR — 절 통 교체(재발급이 이전 토큰을 남기지 않는다 — 남으면 옛 인쇄물이 계속
+// 통과해 "재발급하면 무효"라는 약속이 거짓이 된다).
+//
+// IssuedAt 포인터를 **깊은 사본**으로 끊는다: 얕은 구조체 복사만 하면 저장본과 호출측이 같은
+// time.Time을 가리켜, 호출측이 경유 쓰기를 하면 저장본이 함께 바뀐다(ContractMutator 주석과
+// 같은 계열의 함정 — Firestore는 json 왕복이라 애초에 값이 끊긴다).
+func (m *Memory) SaveCheckinQR(_ context.Context, centerID string, q *domain.CheckinQR) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cp := *q
+	if q.IssuedAt != nil {
+		at := *q.IssuedAt
+		cp.IssuedAt = &at
+	}
+	m.checkinQRs[centerID] = &cp
+	return nil
+}
+
+// ReserveIdempotency — 판정·선점이 뮤텍스 하나 안에서 끝난다(원자적).
+func (m *Memory) ReserveIdempotency(_ context.Context, id, fingerprint string, now time.Time) (IdempotencyOutcome, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.idem == nil {
+		m.idem = map[string]*idempotencyRecord{}
+	}
+	out, reserve := decideIdempotency(m.idem[id], fingerprint, now)
+	if reserve {
+		rec := &idempotencyRecord{State: idemPending, Fingerprint: fingerprint,
+			LeaseUntil: now.Add(IdempotencyLease), CreatedAt: now, ExpiresAt: now.Add(IdempotencyTTL)}
+		if old := m.idem[id]; old != nil && old.ExpiresAt.After(now) {
+			rec.CreatedAt, rec.ExpiresAt = old.CreatedAt, old.ExpiresAt // 인수 — 보존 기간은 유지
+		}
+		m.idem[id] = rec
+	}
+	return out, nil
+}
+
+func (m *Memory) CompleteIdempotency(_ context.Context, id string, status int, contentType string, body []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec := m.idem[id]
+	if rec == nil {
+		return ErrNotFound
+	}
+	rec.State = idemDone
+	rec.Status = status
+	rec.ContentType = contentType
+	rec.Body = append([]byte(nil), body...)
+	return nil
+}
+
+func (m *Memory) ReleaseIdempotency(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.idem, id)
 	return nil
 }
 

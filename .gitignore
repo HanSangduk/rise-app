@@ -19,3 +19,14 @@ serviceAccount*.json
 .firebase/
 .DS_Store
 .claude/scheduled_tasks.lock
+
+# 빌드 산출물(각 하위 .gitignore가 못 덮는 자리)
+app/android/build/
+
+# store/screenshots/frame.py 용 로컬 파이썬 환경(README 지시로 생성)
+.venv/
+
+# Firestore 에뮬레이터가 실행 디렉토리에 남기는 로그(컨포먼스 테스트 산출물)
+firestore-debug.log
+# firebase CLI(emulators:exec)가 같은 자리에 남기는 로그(P74)
+firebase-debug.log

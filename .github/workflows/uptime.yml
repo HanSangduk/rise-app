@@ -1,0 +1,71 @@
+# 외부 생존 감시 (P80) — GCP 바깥에서 30분마다 서버를 두드린다.
+#
+# 왜 GCP 감시와 따로 두나: 2026-11-21 GCP 결제 계정이 닫혀(무료 체험 90일 만료) Cloud Run이 모든 요청에
+# 503을 돌려줬는데 **10일 동안 아무도 몰랐다**. GCP 쪽 알림(setup-monitoring.sh)은 사업용 메일함 하나로만
+# 갔고, 결제가 꺼진 프로젝트에서는 감시·알림 자체가 멈출 수도 있다. 감시는 감시 대상과 같은 계정·같은
+# 결제에 묶이면 안 된다.
+#
+# 알림 경로: 이 잡이 **실패**하면 GitHub가 이 워크플로의 cron을 마지막으로 커밋한 사람에게 메일(+ GitHub
+# 모바일 앱 알림)을 보낸다. 저장소가 공개라 이슈를 열지 않는다 — 장애 공지가 공개 페이지에 남는다.
+# 서버가 죽어 있는 동안 30분마다 실패 메일이 온다(10일을 놓친 뒤라 의도적으로 시끄럽게 둔다).
+#
+# 주의: ① 기본 브랜치(main)에 있어야 돈다. ② 공개 저장소는 60일간 커밋이 없으면 GitHub가 예약 실행을
+# 끈다(끄기 전에 메일이 온다 — 그때 Actions 탭에서 다시 켠다). ③ 손으로 돌려 보기: Actions → uptime → Run workflow.
+name: uptime
+
+on:
+  schedule:
+    - cron: "7,37 * * * *" # 정각·30분은 GitHub 예약 실행이 몰려 밀리므로 비켜 둔다
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe production health
+        shell: bash
+        run: |
+          set -u
+          # 앱(Flutter)은 Cloud Run을 직접 부르고, 어드민은 Hosting /api 리라이트를 거친다 — 두 경로를 다 본다.
+          # 둘 다 Firestore까지 얕게 확인한다(health.go) — {"status":"ok"} 본문까지 봐야 정상이다.
+          urls=(
+            "https://rize-api-773077624928.asia-northeast3.run.app/health"
+            "https://rize-218c1.web.app/api/health"
+          )
+          failed=0
+          for url in "${urls[@]}"; do
+            ok=0; code=000
+            # 콜드 스타트·순간 흔들림으로 울리지 않게 20초 간격 3회까지 본다.
+            for attempt in 1 2 3; do
+              code=$(curl -s -o body.txt -w '%{http_code}' -m 20 -H 'Cache-Control: no-cache' "$url?cb=$(date +%s)$RANDOM" || echo 000)
+              if [ "$code" = "200" ] && grep -q '"status":"ok"' body.txt; then ok=1; break; fi
+              [ "$attempt" -lt 3 ] && sleep 20
+            done
+            if [ "$ok" = 1 ]; then
+              echo "✅ $url → 200 ok" | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              failed=1
+              snippet=$(head -c 160 body.txt | tr '\n' ' ')
+              echo "🚨 $url → HTTP $code · $snippet" | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          if [ "$failed" = 1 ]; then
+            {
+              echo ""
+              echo "### 서버가 응답하지 않습니다 — 확인 순서"
+              echo "1. **결제부터**: https://console.cloud.google.com/billing/linkedaccount?project=rize-218c1 — 결제 계정이 닫혔거나 비활성이면 [활성화]. (11/21 장애 원인. 결제가 꺼진 채 30일이 지나면 데이터가 삭제될 수 있다)"
+              echo "2. Cloud Run 로그: https://console.cloud.google.com/run/detail/asia-northeast3/rize-api/logs?project=rize-218c1 — 'billing is disabled'면 1번, 'panic'·'설정 오류'면 직전 정상 리비전으로 트래픽 100% (P80 이후엔 멱등 키를 아는 리비전으로 — 그 이전 리비전은 재시도 중복을 못 막는다)"
+              echo "3. {\"status\":\"degraded\"}면 서버는 살아 있고 Firestore 연결 문제"
+              echo "4. 앱 경로만 정상이고 web.app/api만 실패면 Hosting 리라이트 문제 → ./deploy-hosting.sh"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=rize 서버 다운::health 확인 실패 — 실행 요약(Summary)의 확인 순서를 볼 것"
+            exit 1
+          fi

@@ -40,6 +40,31 @@ const (
 	JoinRejected = "rejected"
 )
 
+// ConsultRequest — 회원발 재등록/상담 요청(계약 v2.20, P42). JoinRequest와 같은 "요청 큐"
+// 패턴이지만 이미 센터에 귀속된 회원이 보내므로 센터 스코프 컬렉션이다(최상위 아님).
+//
+// 앱의 재등록 데드엔드("센터에 문의해주세요")를 데스크로 잇는 손잡이 — 결제·발급은 여기서
+// 일어나지 않는다. 데스크가 상담 후 기존 수기 플로우(회원권 발급+결제 기록)로 마감하고
+// done 처리한다.
+type ConsultRequest struct {
+	ID       string `json:"id"`
+	MemberID string `json:"member_id"`
+	Kind     string `json:"kind"` // renewal(재등록)|consult(상담)
+	// Note — 회원이 남긴 한 줄(선택). 길이 상한은 서비스가 검증한다.
+	Note      string    `json:"note,omitempty"`
+	Status    string    `json:"status"` // pending|done
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// ConsultRequest.Kind / .Status 값.
+const (
+	ConsultKindRenewal = "renewal"
+	ConsultKindConsult = "consult"
+
+	ConsultPending = "pending"
+	ConsultDone    = "done"
+)
+
 // CheckinRecord — 체크인 감사 로그(내부 전용, API계약 엔티티가 아니다). Member.LastVisitAt
 // 갱신(설계03 §11 "체크인 시 갱신")의 근거를 남기기 위한 최소 기록.
 type CheckinRecord struct {
@@ -71,6 +96,11 @@ type PassMutator func(p *domain.Pass, entries []domain.Ledger) (*domain.Ledger, 
 // 반환 에러는 트랜잭션을 롤백시키고 그대로 호출측으로 올라간다 — 전이 재검증 실패(이미 서명됨·
 // 이미 무효됨 등)를 여기서 돌려주면 그것이 경합의 최종 판정이 된다.
 // 제약은 PassMutator와 같다(순수해야 하고, Store를 다시 부르면 안 된다).
+//
+// c의 포인터 필드(SentAt·FirstSentAt·SignedAt·PenaltyRate)는 **재할당만** 하라
+// (`c.SentAt = &t`). 경유 쓰기(`*c.SentAt = t`)는 금지 — Memory는 저장본의 얕은 사본 위에서
+// mutate를 돌리고 에러 시 사본을 버리는 방식으로 롤백하는데, 포인터가 가리키는 값은 저장본과
+// 공유라 경유 쓰기는 롤백 뒤에도 저장본에 남는다(P40 — P37 리뷰 권고 명문화).
 type ContractMutator func(c *domain.Contract, pass *domain.Pass) error
 
 // ContractSweepMutator — UpdatePassWithLedgerAndContracts가 트랜잭션 안에서 **지목된 계약마다**
@@ -90,6 +120,14 @@ type PurgeCounts struct {
 	HwChecks    int `json:"hw_checks"`
 	Checkins    int `json:"checkins"`
 	Recurrings  int `json:"recurrings"`
+	// ConsultRequests — 재등록/상담 요청(v2.20, P42). 회원이 남긴 한 줄 메모(Note)가 자유
+	// 서술이라 무엇이 적혔는지 서버가 알 수 없다 — 거래 기록이 아니므로 파기 대상이다
+	// (PurgeMemberPersonalData의 센터 스코프 스윕이 함께 지운다, P53).
+	ConsultRequests int `json:"consult_requests"`
+	// JoinRequests — 가입 요청(P48③). **이름·전화번호 원본**을 품는 최상위 컬렉션이라
+	// 센터 스코프 스윕이 닿지 못한다 — DeleteJoinRequestsByUID가 따로 지우고 호출측이
+	// 이 칸에 옮겨 담는다(api.Service.DeleteMyAccount ⑤단계, P53).
+	JoinRequests int `json:"join_requests"`
 }
 
 // Store — 전체 데이터 접근. Firestore(실연동)/Memory(개발) 구현.
@@ -118,6 +156,50 @@ type Store interface {
 	UpdateJoinRequest(ctx context.Context, jr *JoinRequest) error
 	// ListJoinRequests — 센터의 가입 요청 전체(GET /v1/join/requests, 어드민 가정 승인, v1.1 정합 패치).
 	ListJoinRequests(ctx context.Context, centerID string) ([]JoinRequest, error)
+	// ListJoinRequestsByUID — 그 uid가 낸 가입 요청 전부(센터 무관, 최신 먼저, v2.34 · P69).
+	//
+	// 왜 센터가 아니라 uid인가: 미연결 uid의 Principal.CenterID는 **기본 센터 폴백**이라 진실이
+	// 아니다(v2.32). v2.33이 가입 요청에 센터 선택을 열자 2호점에 보낸 요청이 `GET /v1/me`
+	// (기본 센터 큐만 훑던 latestJoinRequest)에 **아예 안 실렸다** — 앱은 "요청 없음"으로
+	// 읽고 사용자는 재요청 → 409 루프에 갇혔다. 신청자의 대기 상태를 묻는 동사는 그 사람의
+	// uid로 물어야 한다. 비용도 낫다: 센터 큐 전체(N, 상태 무관, 운영 기간에 비례해 자란다)
+	// 대신 그 사람의 요청(k, 보통 1~2)만 읽는다.
+	//
+	// 빈 uid는 **빈 목록**이다(DeleteJoinRequestsByUID와 같은 가드 — `uid == ""` 쿼리는
+	// uid가 빈 레거시 문서에 실제로 매칭된다). Firestore는 단일 필드 쿼리라 복합 인덱스가
+	// 필요 없다(정렬은 메모리에서).
+	ListJoinRequestsByUID(ctx context.Context, uid string) ([]JoinRequest, error)
+	// DeleteJoinRequestsByUID — 그 uid가 낸 가입 요청을 **전부** 지우고 건수를 돌려준다
+	// (회원탈퇴, P53). PurgeMemberPersonalData가 못 하는 일이라 별도 동사다:
+	//
+	//	① join_requests는 **최상위 컬렉션**이다(승인 전엔 센터 귀속 전 — Firestore 레이아웃
+	//	   주석 참고). centers/{centerID}/… 아래를 훑는 그 스윕은 여기 닿지 못한다.
+	//	② 이 문서엔 **member_id가 아예 없다**(승인돼야 회원이 생긴다). 키는 uid다 —
+	//	   member_id로 좁히는 deleteWhereMember 계열을 재사용할 수 없다.
+	//
+	// 왜 지우는가: 신청자가 직접 적은 **이름·전화번호 원본**을 품는다. 처리 목적(센터 매칭·
+	// 승인)은 계정이 사라진 순간 영구히 달성 불가능해지고, 계약·결제 기록이 아니라
+	// 개인정보보호법 §21① 단서의 예외를 타지 못한다. 남기면 실해도 있다: JoinApprove가
+	// jr.Name/jr.Phone을 그대로 새 회원 레코드로 굳히므로, pending 요청 하나가 파기한
+	// 이름·번호를 되살리는 **승인 한 번짜리 경로**로 남는다(Member.Anonymized가 번호를
+	// 비우는 이유와 같은 자리 — 그 방어선을 컬렉션 하나 옆에서 우회한다).
+	//
+	// **센터로 좁히지 않는다**(uid 전체). 다른 센터 큐에 남은 요청도 같은 사람의 이름·번호이고,
+	// 그 계정은 이제 존재하지 않아 어느 센터도 승인할 수 없다 — 좁히면 승인 불가능한 PII만
+	// 남는다.
+	//
+	// **없는 uid도 성공이다**(0건 반환 — DeleteUserIndex와 같은 규약): 탈퇴 재시도가 여기서
+	// 막히면 이름·번호가 영구히 남는다. 그래서 이 동사는 몇 번을 돌려도 결과가 같다(멱등).
+	DeleteJoinRequestsByUID(ctx context.Context, uid string) (int, error)
+
+	// ---- 재등록/상담 요청(계약 v2.20, P42) ----
+	// ListConsultRequests — memberID가 빈 값이면 센터 전체. 정렬은 CreatedAt 오름차순 →
+	// ID(동률 안정) — 데스크 큐는 오래 기다린 요청이 위로 온다.
+	CreateConsultRequest(ctx context.Context, centerID string, cr *ConsultRequest) (string, error)
+	GetConsultRequest(ctx context.Context, centerID, id string) (*ConsultRequest, error)
+	// UpdateConsultRequest — 없는 ID면 ErrNotFound(UpdateJoinRequest와 같은 존재 확인 선행).
+	UpdateConsultRequest(ctx context.Context, centerID string, cr *ConsultRequest) error
+	ListConsultRequests(ctx context.Context, centerID, memberID string) ([]ConsultRequest, error)
 
 	// ---- 회원 ----
 	ListMembers(ctx context.Context, centerID, trainerID, q string) ([]domain.Member, error)
@@ -129,9 +211,16 @@ type Store interface {
 	//
 	// 하는 일 두 가지:
 	//   ① anonymized.ID 회원의 **건강·이용 기록**을 지운다 — 체형사진 메타·인바디·수업기록·
-	//      홈워크 체크·체크인·고정 스케줄. 전자상거래법이 보존하라는 "계약·결제 기록"이
-	//      아니므로 개인정보보호법 §21① 단서의 예외를 타지 못한다 = 파기 대상이다.
+	//      홈워크 체크·체크인·고정 스케줄·재등록/상담 요청. 전자상거래법이 보존하라는
+	//      "계약·결제 기록"이 아니므로 개인정보보호법 §21① 단서의 예외를 타지 못한다
+	//      = 파기 대상이다.
 	//   ② 가명화된 회원 문서를 **마지막에** 저장한다.
+	//
+	// 스윕의 사정거리는 **centers/{centerID}/… 아래 + member_id 필드를 가진 컬렉션**까지다.
+	// 둘 중 하나라도 어긋나는 개인정보는 이 동사로 지울 수 없다 — 최상위 컬렉션인
+	// join_requests가 그 경우이고(uid 키), DeleteJoinRequestsByUID가 따로 맡는다(P53).
+	// **새 컬렉션을 만들 때 이 문단을 다시 읽어라**: 회원의 무언가를 담는데 여기 목록에도
+	// 그쪽 동사에도 없으면, 탈퇴는 성공을 보고하면서 그것만 남긴다(P53이 실제로 겪은 결함).
 	//
 	// 순서가 규약이다. 기록을 먼저 지우고 회원 문서를 나중에 쓰면, 중간에 실패했을 때 회원
 	// 문서에 이름·번호가 그대로 남아 **미완료가 눈에 보이고** 재시도가 깨끗하게 다시 돈다.
@@ -264,6 +353,13 @@ type Store interface {
 	GetPayment(ctx context.Context, centerID, id string) (*domain.Payment, error)
 	UpdatePayment(ctx context.Context, centerID string, p *domain.Payment) error
 	ListPayments(ctx context.Context, centerID string) ([]domain.Payment, error)
+	// ListPaymentsByPass — 한 패스에 귀속된 결제만(v2.38, P74). 환불 정산·계약가 상한·계약서 조립은
+	// 패스 1건의 결제만 필요한데 종전엔 센터 전체 결제를 읽고 Go에서 걸렀다 — 센터의 누적 결제
+	// 수에 비례해 환불 견적 1건이 비싸지는 자리다. 정렬은 ListPayments와 같은 규칙(문서 ID).
+	ListPaymentsByPass(ctx context.Context, centerID, passID string) ([]domain.Payment, error)
+	// ListPaymentsByMember — 한 회원의 결제만(v2.38, P74). 앱 마이 탭이 회원마다 부르는 경로가 센터
+	// 전체 결제를 읽지 않게 한다. 정렬은 ListPayments와 같은 규칙.
+	ListPaymentsByMember(ctx context.Context, centerID, memberID string) ([]domain.Payment, error)
 
 	// ---- 전자계약(Contract, v1.1 정합 패치) ----
 	// CreateContract — 계약 문서 하나만 만든다. **수동 생성 경로에서는 쓰지 않는다**
@@ -293,6 +389,8 @@ type Store interface {
 	ListContracts(ctx context.Context, centerID, memberID, status string) ([]domain.Contract, error)
 
 	// ---- 체형사진(동의 게이트는 서비스 레이어, P8) ----
+	// CreateBodyPhoto — bp.ID가 비면 스토어가 ID를 정한다. **비어 있지 않으면 그 ID로 없을 때만 생성**하고,
+	// 이미 있으면 ErrAlreadyExists(P76 — 서비스가 storage_path 해시를 넘겨 메타 POST 재시도를 멱등으로 만든다).
 	CreateBodyPhoto(ctx context.Context, centerID string, bp *domain.BodyPhoto) (string, error)
 	ListBodyPhotos(ctx context.Context, centerID, memberID string) ([]domain.BodyPhoto, error)
 	// GetBodyPhoto — 단건 조회(삭제 표시된 것도 돌려준다 — 복원·파기가 읽어야 한다).
@@ -323,6 +421,16 @@ type Store interface {
 	// ---- 체크인(P44) ----
 	SaveCheckinRecord(ctx context.Context, centerID string, c *CheckinRecord) error
 
+	// ---- 센터 신원(멀티센터 Phase A) ----
+	//
+	// GetCenter — 미등록이면 **빈 값**(ID만 채움, ErrNotFound 아님 — GetBusiness와 같은 규약:
+	// 읽기가 문서를 만들지 않고, 기존 rise 센터처럼 이름 없는 센터도 정상 상태다).
+	// ListCenters — `center` 신원이 등록된 센터만. GetPolicy 지연 시딩·헬스체크가 만드는
+	// "정책만 있는 유령 문서"는 목록에 오르지 않는다.
+	GetCenter(ctx context.Context, centerID string) (*domain.Center, error)
+	SaveCenter(ctx context.Context, c *domain.Center) error
+	ListCenters(ctx context.Context) ([]domain.Center, error)
+
 	// ---- 센터 정책(설정값, P6) ----
 	GetPolicy(ctx context.Context, centerID string) (*domain.Policy, error)
 	SavePolicy(ctx context.Context, centerID string, p *domain.Policy) error
@@ -333,5 +441,110 @@ type Store interface {
 	GetBusiness(ctx context.Context, centerID string) (*domain.Business, error)
 	SaveBusiness(ctx context.Context, centerID string, b *domain.Business) error
 
+	// ---- 시설 신고 상태(체육시설업 — 계약서 템플릿 선택의 근거, P42) ----
+	// GetFacility — 미선언이면 **기본값**(report_status="unknown" — ErrNotFound 아님).
+	// GetBusiness와 같은 규약: 읽기가 문서를 만들지 않는다. unknown은 결측이 아니라 상태다 —
+	// 계약서 스탬프 게이트가 이 값으로 스킵을 고른다(모르는 상태로 문서를 만들지 않는다).
+	// SaveFacility — centers 문서의 `facility` 절만 머지로 쓴다(Policy·Business 불침범 —
+	// SaveBusiness와 같은 규약, P27 SavePolicy 교훈).
+	GetFacility(ctx context.Context, centerID string) (*domain.Facility, error)
+	SaveFacility(ctx context.Context, centerID string, f *domain.Facility) error
+
+	// ---- 데스크 체크인 QR 토큰(센터 비밀, P49) ----
+	// GetCheckinQR — 미발급이면 **빈 값**(token="", issued_at=nil — ErrNotFound 아님).
+	// GetBusiness·GetFacility와 같은 규약: 읽기가 문서를 만들지 않는다. 미발급은 결측이 아니라
+	// 상태다 — self_qr 체크인이 그 상태를 보고 "아직 발급되지 않았다"로 거부한다.
+	// SaveCheckinQR — centers 문서의 `checkin_qr` 절만 머지로 쓴다(Policy·Business·Facility·
+	// center 불침범 — SaveFacility와 같은 규약, P27 SavePolicy 교훈).
+	//
+	// **이 값은 센터 비밀이다.** 스토어는 그것을 모르지만, 읽는 쪽(api.Service)이 owner 전용
+	// 응답과 체크인 대조 두 곳에서만 쓴다 — 회원·트레이너 응답에 실리는 순간 집에서 출석을
+	// 찍을 수 있게 된다(api/service.go의 CheckinQRView 주석 + 키 집합 테스트).
+	GetCheckinQR(ctx context.Context, centerID string) (*domain.CheckinQR, error)
+	SaveCheckinQR(ctx context.Context, centerID string, q *domain.CheckinQR) error
+
+	// ---- 요청 멱등 키(Idempotency-Key 미들웨어, v2.40 · P80) ----
+	// ReserveIdempotency — id(= hex(sha256(uid\x00key)))의 레코드를 **원자적으로** 판정·선점한다.
+	// 결과는 IdempotencyOutcome.Kind: 없음/만료(expires_at <= now) → 새 pending 선점(Reserved),
+	// done + 같은 fingerprint → Replay(저장 응답 동봉), fingerprint 다름 → Mismatch,
+	// pending + lease_until > now → InProgress, pending + lease 만료 → 인수(Reserved, lease 재설정).
+	// 동시 N호출이면 Reserved는 정확히 하나여야 한다(두 구현 모두 — conformance가 고정).
+	ReserveIdempotency(ctx context.Context, id, fingerprint string, now time.Time) (IdempotencyOutcome, error)
+	// CompleteIdempotency — 선점한 레코드를 done으로 바꾸고 응답(상태·Content-Type·본문)을 저장한다.
+	// expires_at은 그대로 둔다. 레코드가 없으면 ErrNotFound.
+	CompleteIdempotency(ctx context.Context, id string, status int, contentType string, body []byte) error
+	// ReleaseIdempotency — 레코드를 삭제한다(없어도 nil). 실패 응답이면 같은 키 재시도가 다시 실행되게 한다.
+	ReleaseIdempotency(ctx context.Context, id string) error
+
 	Close() error
+}
+
+// ---- 요청 멱등 키 타입(v2.40, P80) ----
+
+const (
+	// IdempotencyLease — pending 선점의 유효 시간. 이 안에 같은 키가 또 오면 InProgress(409),
+	// 지나면(인스턴스가 요청 도중 죽은 경우) 다음 요청이 인수한다.
+	IdempotencyLease = 60 * time.Second
+	// IdempotencyTTL — 레코드 보존 기간(expires_at). 이후엔 없는 것으로 취급한다
+	// (Firestore TTL 정책은 별도로 켠다 — 안 켜도 동작은 같고 문서만 쌓인다).
+	//
+	// 1시간인 이유(P80 반박 검토 — 개인정보): 저장되는 2xx 본문에는 회원 레코드·인바디 수치 같은 개인정보
+	// 사본이 실리고, 회원탈퇴 파기는 이 컬렉션을 훑지 않는다. 쓰는 쪽은 자동 재시도(20초 안)와 재클릭
+	// 기억(클라 10분)뿐이라 24시간은 필요 없는 보관이다. 1시간이면 두 창을 넉넉히 덮고, TTL 삭제 지연(보통
+	// 24시간 안)을 더해도 사본은 하루 안에 사라진다.
+	IdempotencyTTL = 1 * time.Hour
+)
+
+// IdempotencyKind — ReserveIdempotency 판정 결과.
+type IdempotencyKind int
+
+const (
+	IdempotencyReserved   IdempotencyKind = iota + 1 // 호출자가 실행권을 얻었다
+	IdempotencyReplay                                // 완료 응답이 저장돼 있다(Outcome의 Status/ContentType/Body)
+	IdempotencyMismatch                              // 같은 키에 다른 요청 내용
+	IdempotencyInProgress                            // 다른 요청이 처리 중(lease 유효)
+)
+
+// IdempotencyOutcome — ReserveIdempotency 결과. Replay일 때만 Status·ContentType·Body가 채워진다.
+type IdempotencyOutcome struct {
+	Kind        IdempotencyKind
+	Status      int
+	ContentType string
+	Body        []byte
+}
+
+// idempotencyRecord — 두 구현이 공유하는 판정 로직(decideIdempotency)의 입력.
+type idempotencyRecord struct {
+	State       string // "pending" | "done"
+	Fingerprint string
+	LeaseUntil  time.Time
+	CreatedAt   time.Time
+	ExpiresAt   time.Time
+	Status      int
+	ContentType string
+	Body        []byte
+}
+
+const (
+	idemPending = "pending"
+	idemDone    = "done"
+)
+
+// decideIdempotency — rec(nil=없음)와 now로 판정한다. reserve=true면 호출자가 새/갱신
+// 레코드를 써야 한다(Memory·Firestore가 같은 규칙을 쓰도록 한 곳에 둔다).
+func decideIdempotency(rec *idempotencyRecord, fingerprint string, now time.Time) (out IdempotencyOutcome, reserve bool) {
+	if rec == nil || !rec.ExpiresAt.After(now) {
+		return IdempotencyOutcome{Kind: IdempotencyReserved}, true
+	}
+	if rec.Fingerprint != fingerprint {
+		return IdempotencyOutcome{Kind: IdempotencyMismatch}, false
+	}
+	if rec.State == idemDone {
+		return IdempotencyOutcome{Kind: IdempotencyReplay, Status: rec.Status, ContentType: rec.ContentType,
+			Body: append([]byte(nil), rec.Body...)}, false
+	}
+	if rec.LeaseUntil.After(now) {
+		return IdempotencyOutcome{Kind: IdempotencyInProgress}, false
+	}
+	return IdempotencyOutcome{Kind: IdempotencyReserved}, true // lease 만료 — 인수
 }

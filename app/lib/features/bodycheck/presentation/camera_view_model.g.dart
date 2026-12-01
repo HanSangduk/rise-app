@@ -44,7 +44,7 @@ final class CameraViewModelProvider
   }
 }
 
-String _$cameraViewModelHash() => r'f39015e23dd9d15a1ff9097b90fef2562dcc9a3c';
+String _$cameraViewModelHash() => r'd81e53fb0c96c5a0668e36826d1f5e18a8c9b4cc';
 
 /// 셔터 → 실촬영 → Firebase Storage 업로드 → `POST /v1/body-photos`.
 

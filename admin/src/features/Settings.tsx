@@ -1,21 +1,35 @@
 // 설정 · 직원 — 목업 s-set 1:1(대표 전용, App.tsx에서 owner 게이트).
+//
+// **트레이너의 자기 프로필·휴무 편집은 이 화면이 아니라 MyProfile.tsx다**(P58 B3). 이 화면의
+// 나머지 카드(정책·사업자·신원·체크인 QR·직원 생애주기)는 서버가 전부 owner 전용이라
+// 탭을 트레이너에게 열면 "눌러보고 403" 카드가 여섯 개 생긴다.
+// **앱 가입 요청 큐는 이 화면에 없다**(P69) — 회원 관리 탭 최상단(features/JoinRequests.tsx)으로
+// 옮겼다. "신청한 회원"은 회원 관리에서 찾는데 큐가 설정 6번째 카드에 있어 대표가 못 찾았다.
+// 이 화면에는 "센터·앱 연결" 카드에 그리로 가는 문 한 줄만 남긴다. 서버가 본인에게 허용하는 두
+// 동사(PUT /profile · POST /offdays — service.go `!p.IsOwner() && p.UID != uid`)만 그쪽 탭이
+// 같은 모달(OffdaysModal·ProfileModal, export)을 빌려 쓴다. 직원 표의 [프로필]·[휴무] 버튼에
+// isOwner 게이트가 없는 것은 그래서 화석이 아니라 의도다 — 대표는 **누구의** 것이든 고친다.
 // 직원 신규 생성은 v1.8(POST /v1/staff)로 실제 초대 플로우가 됐다(InviteStaffModal).
 // v2.0(P08 직원 생애주기)으로 **되돌리기**가 생겼다 — 정정(PUT /v1/staff/{uid}) · 담당 이관
 // (transfer) · 퇴사(deactivate) · 재입사(reactivate). 종전엔 이름 오타·역할 오지정·퇴사를
 // 처리할 경로가 없어 잘못 초대하면 영구히 남았다.
 // 운영 정책은 v1.4(PUT /v1/center)로 실제 편집 폼이 됐다 — 하드코딩 금지 원칙(설계00 §3.1)의
 // 마지막 조각.
-import { useEffect, useId, useRef, useState } from "react";
-import { FirebaseError } from "firebase/app";
+// DragEvent는 React 합성 이벤트와 DOM 전역이 같은 이름이라 별칭으로 가른다 — 창 전체에 거는
+// 리스너(TrainerPhotoField)는 DOM 쪽 타입이어야 한다.
+import { useEffect, useId, useRef, useState, type DragEvent as ReactDragEvent } from "react";
 import { sendPasswordResetEmail } from "firebase/auth";
+import { InitialPasswordNotice } from "./InitialPasswordNotice";
 import {
   ArrowRightLeft,
   CalendarOff,
   Check,
   IdCard,
+  ImagePlus,
   Pencil,
   Plus,
   Save,
+  Trash2,
   TriangleAlert,
   UserCheck,
   UserMinus,
@@ -43,30 +57,34 @@ import {
   Table,
   Textarea,
 } from "@/components/ui";
-import { ApiError } from "@/lib/api";
+import { ApiError, isRouteNotFound } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { auth } from "@/lib/firebase";
-// 데스크 체크인 QR(P11) — 토큰 입력·QR 렌더·A4 인쇄 시트가 한 덩어리라 별 파일로 뺀다
-// (인쇄 포털·print 전용 CSS·지문 계산이 이 화면의 다른 섹션과 공유하는 게 하나도 없다).
+import { mailErrorKo } from "@/lib/firebaseErrorKo";
+// 데스크 체크인 QR(P11 → P49) — 발급·QR 렌더·A4 인쇄 시트가 한 덩어리라 별 파일로 뺀다
+// (인쇄 포털·print 전용 CSS가 이 화면의 다른 섹션과 공유하는 게 하나도 없다).
 import { CheckinQrCard } from "@/features/CheckinQr";
 import {
-  useApproveJoin,
   useBookings,
   useCenter,
   useCreateStaff,
   useDeactivateStaff,
-  useJoinRequests,
   useMembers,
   useReactivateStaff,
   useRecurrings,
+  useSaveFacility,
   useSetOffdays,
   useStaff,
   useTransferStaff,
   useUpdateCenterBusiness,
+  useUpdateCenterIdentity,
   useUpdateCenterPolicy,
   useUpdateStaff,
   useUpdateStaffProfile,
+  useUploadStaffPhoto,
 } from "@/lib/queries";
+// 업로드 전 축소(캔버스) — 폰 사진 3~5MB를 서버 상한(2MB) 아래로 줄인다. 상세는 그 파일 머리주석.
+import { PHOTO_MAX_SIDE, formatBytes, preparePhoto } from "@/lib/imageDownscale";
 import {
   formatCurrency,
   formatPercent,
@@ -85,17 +103,29 @@ import {
   BUSINESS_PHONE_DIGITS_MIN,
   BUSINESS_PHONE_MAX,
   BUSINESS_REG_NO_DIGITS,
+  CENTER_ADDRESS_MAX,
+  CENTER_NAME_MAX,
+  CENTER_PHONE_MAX,
   EMPTY_BUSINESS,
+  EMPTY_FACILITY,
   MAX_PENALTY_PCT,
   WEEKDAY_LABEL,
   businessMissingFields,
+  CENTER_NAME_FALLBACK,
+  centerDisplayName,
+  centerHours,
+  centerIdentityOf,
+  hourLabel,
+  hoursValid,
   toBookingRef,
   type BookingRef,
   type Center,
   type CenterBusiness,
   type CenterBusinessView,
+  type CenterFacility,
+  type CenterIdentity,
   type CenterPolicy,
-  type JoinRequest,
+  type FacilityReportStatus,
   type Payout,
   type PayoutType,
   type Staff,
@@ -106,14 +136,13 @@ import {
   type StaffUpdateRequest,
 } from "@/lib/types";
 
-export function Settings() {
+export function Settings({ onOpenMembers }: { onOpenMembers?: () => void }) {
   const { me } = useAuth();
   // 이 화면 자체가 App.tsx owner 게이트 뒤에 있지만, 초대는 서버도 owner만 허용하므로(403)
   // 버튼 노출도 같은 조건으로 한 번 더 잠근다 — 눌러보고 403을 받는 UI를 만들지 않는다.
   const isOwner = me?.role === "owner";
   const staffQ = useStaff();
   const centerQ = useCenter();
-  const joinReqQ = useJoinRequests();
   const [inviteOpen, setInviteOpen] = useState(false);
   const [offdayTarget, setOffdayTarget] = useState<Staff | null>(null);
   const [profileTarget, setProfileTarget] = useState<Staff | null>(null);
@@ -126,22 +155,6 @@ export function Settings() {
   );
   const [deactivateTarget, setDeactivateTarget] = useState<Staff | null>(null);
   const [reactivateTarget, setReactivateTarget] = useState<Staff | null>(null);
-  // 가입 요청 승인은 되돌릴 수 없다(승인 즉시 그 계정이 회원 데이터를 본다) — 목록이 폴링으로
-  // 움직이는 화면에서 한 번의 오클릭이 **남의 계정을 남의 기록에 붙인다**. 확인 창을 한 단계 둔다.
-  const [approveTarget, setApproveTarget] = useState<JoinRequest | null>(null);
-
-  // 서버는 최신순으로 주는데, 그대로 그리면 폴링(60초·창 포커스)으로 새 요청이 **맨 위에 삽입**돼
-  // 보고 있던 행이 전부 한 칸 내려간다 — 승인 버튼을 누르려던 손 밑에서 대상이 바뀌는 구조다.
-  // 요청 시각 오름차순(먼저 온 순)으로 고정하면 새 요청은 항상 **끝에 붙어** 기존 행이 움직이지
-  // 않는다. 처리 순서도 선착순이라 화면 순서와 대표의 일 처리 순서가 같아진다.
-  // (동시각 tie는 id로 갈라 매 응답마다 순서가 흔들리지 않게 한다.)
-  const joinRequests = [...(joinReqQ.data ?? [])].sort(
-    (a, b) => a.requested_at.localeCompare(b.requested_at) || a.id.localeCompare(b.id),
-  );
-  // 끝에 붙은 새 요청이 그냥 묻히지 않게 표시만 남긴다(최신순 정렬이 하던 "눈에 띄기" 역할).
-  // 응답 전(undefined)과 "응답이 빈 목록"을 구분해 넘긴다 — 첫 응답이 기준선이다.
-  const freshJoinIds = useFreshIds(joinReqQ.data ? joinRequests.map((r) => r.id) : undefined);
-
   const allStaff = staffQ.data ?? [];
   // GET /v1/staff는 inactive도 준다(이름 해석 보존) — 재직/퇴사 구분은 클라이언트 몫이다.
   const activeStaff = allStaff.filter((s) => isStaffActive(s));
@@ -181,6 +194,15 @@ export function Settings() {
                 s.profile.title && (
                   <div className="truncate text-[10.5px] text-muted">{s.profile.title}</div>
                 )
+              )}
+              {/* 로그인 ID(v2.36). "이 사람 로그인이 안 돼요"에 대표가 답할 수 있어야 하고,
+                  오타로 초대한 주소도 여기서 드러난다. v2.36 이전에 만든 계정은 서버에 값이
+                  없으므로 **줄 자체를 그리지 않는다** — 빈 칸을 그리면 "이메일이 없는 계정"으로
+                  읽힌다(실제로는 모르는 것이다). */}
+              {s.email && (
+                <div className="truncate font-mono text-[10.5px] text-muted" title={s.email}>
+                  {s.email}
+                </div>
               )}
             </div>
           </div>
@@ -268,7 +290,7 @@ export function Settings() {
             {staffQ.isLoading ? (
               <Spinner />
             ) : staffQ.isError ? (
-              <ErrorState error={staffQ.error} />
+              <ErrorState error={staffQ.error} onRetry={() => void staffQ.refetch()} />
             ) : !staffQ.data?.length ? (
               <EmptyState>등록된 직원이 없습니다.</EmptyState>
             ) : (
@@ -313,11 +335,40 @@ export function Settings() {
             {centerQ.isLoading ? (
               <Spinner />
             ) : centerQ.isError ? (
-              <ErrorState error={centerQ.error} />
+              <ErrorState error={centerQ.error} onRetry={() => void centerQ.refetch()} />
             ) : !centerQ.data ? (
               <EmptyState>정책 정보가 없습니다.</EmptyState>
             ) : (
               <PolicyEditForm initial={centerQ.data.policy} />
+            )}
+          </CardContent>
+        </Card>
+
+        {/* 센터 신원(P55) — 상호·전화·주소. 사업자 정보 **앞**에 둔다: 이 화면에서 제일 먼저
+            채워야 하는 값이고(비어 있으면 회원 앱이 임시 상호를 찍고 '센터에 전화하기'가
+            사업자 번호로 폴백한다 — GET /v1/public/center, v2.29), 옆 카드의
+            사업자명(상호)과 헷갈리기 쉬워 두 카드가 붙어 있어야 차이를 읽는다. */}
+        <Card>
+          <CardHeader>
+            <CardTitle>센터 신원</CardTitle>
+            {/* 배지는 **저장된** 상태만 말한다(사업자 정보·시설 신고 배지와 같은 규약) — 편집 중인
+                입력이 "등록됨"으로 보이면 회원 앱에 이미 뜬다고 오해한다. */}
+            {centerQ.data &&
+              (centerIdentityOf(centerQ.data).name.trim() ? (
+                <Badge tone="ok">등록 완료</Badge>
+              ) : (
+                <Badge tone="warn">상호 미등록</Badge>
+              ))}
+          </CardHeader>
+          <CardContent>
+            {centerQ.isLoading ? (
+              <Spinner />
+            ) : centerQ.isError ? (
+              <ErrorState error={centerQ.error} onRetry={() => void centerQ.refetch()} />
+            ) : !centerQ.data ? (
+              <EmptyState>센터 정보를 불러오지 못했습니다.</EmptyState>
+            ) : (
+              <CenterIdentityEditForm initial={centerIdentityOf(centerQ.data)} />
             )}
           </CardContent>
         </Card>
@@ -339,7 +390,7 @@ export function Settings() {
             {centerQ.isLoading ? (
               <Spinner />
             ) : centerQ.isError ? (
-              <ErrorState error={centerQ.error} />
+              <ErrorState error={centerQ.error} onRetry={() => void centerQ.refetch()} />
             ) : !centerQ.data ? (
               <EmptyState>사업자 정보를 불러오지 못했습니다.</EmptyState>
             ) : (
@@ -348,48 +399,32 @@ export function Settings() {
           </CardContent>
         </Card>
 
+        {/* 체육시설업 신고(P42) — 사업자 정보 옆자리. 계약서 템플릿 2종(신고/비대상)을 가르는
+            상태 선언이라 법적 신원(사업자 정보)과 같은 구역에 둔다. */}
         <Card>
           <CardHeader>
-            <CardTitle>가입 요청 승인</CardTitle>
-            <Badge tone="muted">{joinReqQ.data?.length ?? 0}건</Badge>
+            <CardTitle>체육시설업 신고</CardTitle>
+            {/* 사업자 정보 배지와 같은 규약 — 배지는 **저장된** 상태만 말한다(편집 중 값은 폼 몫).
+                미확인만 warn인 이유: 그 상태로는 계약서 본문이 발행되지 않는다(P42). */}
+            {centerQ.data &&
+              (facilityOf(centerQ.data).report_status === "unknown" ? (
+                <Badge tone="warn">미확인</Badge>
+              ) : facilityOf(centerQ.data).report_status === "reported" ? (
+                <Badge tone="ok">신고함</Badge>
+              ) : (
+                <Badge tone="ok">신고 대상 아님</Badge>
+              ))}
           </CardHeader>
           <CardContent>
-            {joinReqQ.isLoading ? (
+            {centerQ.isLoading ? (
               <Spinner />
-            ) : joinReqQ.isError ? (
-              <ErrorState error={joinReqQ.error} />
-            ) : !joinRequests.length ? (
-              <EmptyState>대기 중인 가입 요청이 없습니다.</EmptyState>
+            ) : centerQ.isError ? (
+              <ErrorState error={centerQ.error} onRetry={() => void centerQ.refetch()} />
+            ) : !centerQ.data ? (
+              <EmptyState>시설 신고 정보를 불러오지 못했습니다.</EmptyState>
             ) : (
-              <div className="space-y-1.5">
-                {joinRequests.map((r) => (
-                  <div
-                    key={r.id}
-                    className="flex items-center justify-between rounded-[10px] bg-panel-2 px-3 py-2 text-[12.5px]"
-                  >
-                    <span className="flex flex-wrap items-center gap-1.5">
-                      <b>{r.name}</b> <span className="text-muted">{r.phone}</span>
-                      {/* 이 화면을 열어둔 사이에 새로 들어온 요청 — 목록 끝에 붙으므로 표시로 알린다. */}
-                      {freshJoinIds.has(r.id) && <Badge tone="brand">새 요청</Badge>}
-                    </span>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => setApproveTarget(r)}
-                      title="확인 창에서 이름·번호를 한 번 더 보고 승인합니다"
-                    >
-                      <Check className="h-3.5 w-3.5" /> 승인
-                    </Button>
-                  </div>
-                ))}
-              </div>
+              <FacilityEditForm initial={facilityOf(centerQ.data)} />
             )}
-            {/* 승인 실패 문구는 확인 창 안에 있다(창이 열린 채로 남아 재시도가 그 자리에서 된다). */}
-            <p className="mt-2.5 text-[10.5px] text-muted">
-              전화번호가 자동 매칭되지 않은 회원의 "센터 찾기" 요청만 여기 쌓입니다(폴백 경로,
-              P48). 목록은 1분마다 자동 갱신되고, 먼저 온 순으로 고정돼 새 요청이 끼어들어도 기존
-              줄이 밀리지 않습니다.
-            </p>
           </CardContent>
         </Card>
 
@@ -403,14 +438,39 @@ export function Settings() {
                 <TR>
                   <TD className="text-muted">센터명</TD>
                   <TD>
-                    {/* GET /v1/center(v1.4 확정)는 center_id+policy만 반환 — 표시명은 앱 셸과 동일한 고정값. */}
-                    <b>라이즈 컨디셔닝 센터</b> (강남)
+                    {/* [P55] 하드코딩을 걷어냈다 — 셸 헤더·사이드바와 **같은 해석**(centerDisplayName)을
+                        쓴다. 여기만 서버 값으로 바꾸면 같은 센터가 화면마다 다른 이름이 된다. */}
+                    <b>{centerDisplayName(centerQ.data)}</b>{" "}
+                    {centerIdentityOf(centerQ.data).name.trim() ? (
+                      <span className="text-muted">— 위 "센터 신원"에서 바꿉니다</span>
+                    ) : (
+                      // 미등록 상태를 숨기지 않는다: 지금 보이는 이름은 서버 값이 아니라 화면의
+                      // 폴백이고, 회원 앱도 같은 임시 상호를 보여준다(P56 L10).
+                      <span className="text-warn">— 아직 등록 전(임시 표시)</span>
+                    )}
                   </TD>
                 </TR>
                 <TR>
                   <TD className="text-muted">회원 연결(기본)</TD>
                   <TD>
                     <b>등록하면 끝</b> — 앱에서 번호 인증 시 자동 매칭 + 이름 확인 1탭
+                    {/* 가입 요청 큐가 있던 자리(P69) — 이 탭에서 찾던 대표가 헤매지 않게 실제 링크
+                        한 줄만 남긴다. 콜백이 없으면 일반 텍스트(데드 링크 금지 — Dashboard NameLink 규약). */}
+                    <div className="mt-1 text-[11px] text-muted">
+                      앱에서 보낸 가입 요청은{" "}
+                      {onOpenMembers ? (
+                        <button
+                          type="button"
+                          onClick={onOpenMembers}
+                          className="font-bold text-ink underline decoration-dotted underline-offset-2 transition hover:text-brand"
+                        >
+                          회원 관리
+                        </button>
+                      ) : (
+                        <b className="text-ink">회원 관리</b>
+                      )}{" "}
+                      맨 위에서 승인합니다.
+                    </div>
                   </TD>
                 </TR>
                 <TR>
@@ -420,14 +480,18 @@ export function Settings() {
               </tbody>
             </Table>
             <p className="mt-2.5 text-[10.5px] text-muted">
+              {/* 내부 티켓 번호(P48) 제거 — 대표에게 의미 없는 문자열이다(어드민 UX 감사). */}
               초대코드 입력은 없습니다. 이름 확인은 오타 번호로 남의 기록에 연결되는 사고를 막는
-              안전장치입니다(P48).
+              안전장치입니다.
             </p>
           </CardContent>
         </Card>
 
         {/* 데스크 체크인 QR — 대표 전용. 이 화면 자체가 App.tsx owner 게이트 뒤에 있지만,
-            운영 토큰을 다루는 자리라 이 화면의 관례대로 한 겹 더 잠근다(초대 버튼과 같은 조건). */}
+            운영 토큰(owner 전용 API)을 다루는 자리라 이 화면의 관례대로 한 겹 더 잠근다
+            (초대 버튼과 같은 조건). **이 두 겹이 useCheckinQr에 enabled 인자가 없는 근거다**
+            — 트레이너 세션에서는 카드가 마운트되지 않아 조회 자체가 일어나지 않는다
+            (queries.ts useCheckinQr 주석). 이 줄에서 게이트를 빼면 그 훅이 403을 받는다. */}
         {isOwner && <CheckinQrCard />}
 
         <Card>
@@ -446,7 +510,18 @@ export function Settings() {
       {/* 조건부 마운트 — 닫으면 언마운트되므로 다시 열 때 폼이 항상 빈 상태로 시작한다. */}
       {inviteOpen && <InviteStaffModal onClose={() => setInviteOpen(false)} />}
       {offdayTarget && <OffdaysModal staff={offdayTarget} onClose={() => setOffdayTarget(null)} />}
-      {profileTarget && <ProfileModal staff={profileTarget} onClose={() => setProfileTarget(null)} />}
+      {profileTarget && (
+        /* 퇴사 행은 photoEditable=false — 서버가 퇴사자 업로드를 400으로 막는다(v2.31). 눌러야 실패하는
+           [사진 선택]을 만들지 않고 그 사실을 문장으로 말한다(MyProfile의 owner-only 선례와 같은 규율).
+           clearable은 퇴사 행에서도 true — 퇴사자 프로필 PUT은 서버가 허용하고, 빈 photo_url 저장이 이
+           배포 이전에 퇴사한 스태프의 잔류 파일(또는 미구성 건너뜀분)을 지우는 유일한 어드민 경로다. */
+        <ProfileModal
+          staff={profileTarget}
+          photoEditable={isStaffActive(profileTarget)}
+          clearable
+          onClose={() => setProfileTarget(null)}
+        />
+      )}
       {editTarget && (
         <StaffEditModal
           staff={editTarget}
@@ -489,92 +564,7 @@ export function Settings() {
       {reactivateTarget && (
         <ReactivateStaffModal staff={reactivateTarget} onClose={() => setReactivateTarget(null)} />
       )}
-      {approveTarget && (
-        <ApproveJoinModal
-          request={approveTarget}
-          onClose={() => setApproveTarget(null)}
-          // 목록에서 사라진 요청(다른 기기에서 이미 승인·취소됨)을 계속 승인 대상으로 붙들지 않는다.
-          gone={!joinRequests.some((r) => r.id === approveTarget.id)}
-        />
-      )}
     </div>
-  );
-}
-
-// 폴링으로 갱신되는 목록에서 **이 화면을 연 뒤 새로 들어온 항목**의 id 집합.
-//
-// 기준선은 **첫 응답이 도착한 순간**이다. 로딩 중의 빈 배열을 기준선으로 삼으면 처음 뜬 요청들이
-// 전부 "새 요청"이 되어 배지가 아무 뜻도 갖지 못한다 — 그래서 미도착은 undefined로 구분해 건너뛴다.
-// 한 번 새 것으로 표시한 id는 계속 유지한다(다음 폴링에서 조용히 평범해지면 표시의 의미가 없다).
-function useFreshIds(ids: string[] | undefined): Set<string> {
-  const seen = useRef<Set<string> | null>(null);
-  const [fresh, setFresh] = useState<Set<string>>(new Set());
-  // 배열은 매 렌더 새 참조라 내용으로 비교한다(정렬이 고정돼 있어 문자열 비교로 충분).
-  const key = ids ? ids.join(",") : null;
-  useEffect(() => {
-    if (key === null) return; // 아직 응답 전 — 기준선을 잡지 않는다
-    const list = key ? key.split(",") : [];
-    const prev = seen.current;
-    // 사라진 id도 기억에 남긴다 — 다른 기기에서 처리됐다가 되살아난 요청을 "새 요청"으로 속이지 않는다.
-    seen.current = new Set([...(prev ?? []), ...list]);
-    if (prev === null) return; // 첫 응답 = 내가 오기 전부터 있던 것
-    const added = list.filter((id) => !prev.has(id));
-    if (added.length) setFresh((old) => new Set([...old, ...added]));
-  }, [key]);
-  return fresh;
-}
-
-// 가입 요청 승인 확인 — 되돌리기가 없는 유일한 1클릭 동작이라 한 단계를 세운다.
-//
-// 왜 폴링을 끄지 않고 확인 창을 세웠나: 회원 앱이 "센터에서 승인하면 연결돼요"라고 약속하고
-// 대기 화면에 머문다(queries.ts JOIN_REQUESTS_POLL_MS). 폴링을 끄면 그 약속이 깨진다.
-// 정렬 고정만으로도 삽입에 의한 밀림은 사라지지만, **삭제**(다른 기기·다른 대표가 먼저 승인)와
-// 손이 이미 움직이는 중인 클릭까지는 막지 못한다 — 그래서 대상을 객체로 붙들고 이름·번호를
-// 다시 보여준 뒤에 실행한다. 승인은 하루 0~2건이라 한 클릭의 비용이 오연결 위험보다 싸다.
-function ApproveJoinModal({
-  request,
-  onClose,
-  gone,
-}: {
-  request: JoinRequest;
-  onClose: () => void;
-  gone: boolean;
-}) {
-  const approveJoin = useApproveJoin();
-  return (
-    <Modal open onClose={onClose} title="가입 요청 승인">
-      <div className="space-y-3">
-        <p className="text-[12.5px]">
-          <b>{request.name}</b> <span className="text-muted">{request.phone}</span> 님을 이 센터
-          회원으로 연결합니다.
-        </p>
-        {gone ? (
-          <p className="rounded-[10px] border border-warn/40 bg-warn/10 px-3 py-2 text-[11px] text-warn">
-            <TriangleAlert className="mr-1 inline h-3.5 w-3.5" />이 요청이 목록에서 사라졌어요 —
-            다른 기기에서 이미 처리됐을 수 있습니다. 창을 닫고 목록을 다시 확인해주세요.
-          </p>
-        ) : (
-          <p className="text-[10.5px] text-muted">
-            승인하면 그 계정이 바로 이 회원의 기록을 보게 되고{" "}
-            <b className="text-ink">되돌리는 버튼은 없습니다</b>. 목록은 1분마다 갱신되니 눈앞의 그
-            사람이 맞는지 이름·번호를 한 번만 확인해주세요.
-          </p>
-        )}
-        {approveJoin.isError && (
-          <p className="text-[11px] text-danger">승인 실패: {approveJoin.error.message}</p>
-        )}
-        <Button
-          className="w-full"
-          disabled={approveJoin.isPending || gone}
-          onClick={() => approveJoin.mutate(request.id, { onSuccess: onClose })}
-        >
-          <Check className="h-4 w-4" /> {approveJoin.isPending ? "승인 중…" : "승인하기"}
-        </Button>
-        <Button className="w-full" variant="outline" onClick={onClose}>
-          취소
-        </Button>
-      </div>
-    </Modal>
   );
 }
 
@@ -629,6 +619,10 @@ function PolicyEditForm({ initial }: { initial: CenterPolicy }) {
   // -1(무제한) 입력 자체가 불가능했다. 저장 시 파싱하고, 빈/불량이면 저장을 잠근다.
   const [maxHolds, setMaxHolds] = useState(String(initial.max_holds_per_pass));
   const [maxHoldDays, setMaxHoldDays] = useState(String(initial.max_hold_total_days));
+  // 운영시간 — 필드가 없는 응답(구서버·미저장 센터)은 centerHours가 9/21로 접는다. 그 상태에서
+  // 대표가 값을 바꾸면 그때 처음으로 patch에 실려 나간다(그전까지 서버는 계속 기본값을 쓴다).
+  const [openHour, setOpenHour] = useState(centerHours(initial).open);
+  const [closeHour, setCloseHour] = useState(centerHours(initial).close);
   // 저장 성공 문구는 이후 입력이 바뀌면 숨긴다 — "저장됐어요"가 미저장 수정 위에 남지 않게.
   const [touched, setTouched] = useState(false);
   // 컷오프 상향 확인 창(P14 H1) — 되돌릴 수 없는 결과가 딸린 저장에만 한 단계를 세운다.
@@ -645,6 +639,11 @@ function PolicyEditForm({ initial }: { initial: CenterPolicy }) {
     parsedMaxHolds >= -1 &&
     parsedMaxHoldDays >= -1 &&
     !holdsRangeBad;
+
+  // 서버 검증 미러(0 ≤ 첫 ＜ 마지막 ≤ 23). 두 칸이 각각은 범위 안이어도 **역전**될 수 있어
+  // (첫 20시 · 마지막 8시) 칸별 클램프만으로는 못 막는다 — 홀딩 상한과 같은 자리의 게이트다.
+  const hoursOk = hoursValid(openHour, closeHour);
+  const slotCount = hoursOk ? closeHour - openHour + 1 : 0;
 
   // 바뀐 필드만 담은 patch. 위약금율은 % 값끼리 비교한다 — 0~1 소수로 되돌린 뒤 비교하면
   // 부동소수 왕복 오차가 "안 바꿨는데 바뀐 필드"를 만든다.
@@ -663,6 +662,14 @@ function PolicyEditForm({ initial }: { initial: CenterPolicy }) {
       patch.max_hold_total_days = parsedMaxHoldDays;
     }
   }
+  // 운영시간도 **접은 값끼리** 비교한다(위약금율을 % 값끼리 비교하는 것과 같은 이유): 필드가
+  // 없던 응답의 기준선은 9/21이므로, 대표가 9/21 그대로 두면 patch에 실리지 않는다 — 서버는
+  // 계속 "필드 부재 = 9/21"로 같은 결과를 낸다. 값을 실제로 바꾼 순간에만 나간다.
+  if (hoursOk) {
+    const base = centerHours(baseline);
+    if (openHour !== base.open) patch.open_hour = openHour;
+    if (closeHour !== base.close) patch.close_hour = closeHour;
+  }
   const changedCount = Object.keys(patch).length;
   // 컷오프를 **올릴 때만** 확인한다. 내리는 쪽은 페널티 구간이 줄어드는 방향이라 회원에게
   // 불리한 결과가 새로 생기지 않는다.
@@ -672,12 +679,15 @@ function PolicyEditForm({ initial }: { initial: CenterPolicy }) {
   // 이 창을 연 뒤 **다른 창·다른 대표가** 정책을 바꿨나. 조용히 지나가면 화면의 숫자와 실제
   // 정책이 다른 채로 대표가 돈과 약관을 판단하게 된다. (내 저장은 성공 시 baseline을 갱신하므로
   // 여기 걸리지 않는다 — 아래 save의 onSuccess 참고.)
-  const serverMoved = (Object.keys(baseline) as (keyof CenterPolicy)[]).some(
-    (k) => baseline[k] !== initial[k],
-  );
+  const serverMoved =
+    (Object.keys(baseline) as (keyof CenterPolicy)[]).some((k) => baseline[k] !== initial[k]) ||
+    // 운영시간만 따로 한 번 더 본다: baseline의 **키 순회**라 "없던 필드가 생기는" 변화를 놓친다
+    // (구서버 응답으로 창을 연 뒤 다른 창이 처음으로 운영시간을 저장한 경우가 정확히 그 모양이다).
+    centerHours(baseline).open !== centerHours(initial).open ||
+    centerHours(baseline).close !== centerHours(initial).close;
 
   function save() {
-    if (!holdsValid || changedCount === 0) return;
+    if (!holdsValid || !hoursOk || changedCount === 0) return;
     setTouched(false);
     setConfirmCutoff(false);
     // 저장이 끝나면 서버가 돌려준 정책이 새 기준선이다 — 그래야 다음 patch가 다시 "내가 바꾼
@@ -697,6 +707,57 @@ function PolicyEditForm({ initial }: { initial: CenterPolicy }) {
     <div>
       {/* React onChange는 버블링된다 — 그리드 어느 필드가 바뀌어도 성공 문구를 숨긴다. */}
       <div className="grid grid-cols-2 gap-2" onChange={() => setTouched(true)}>
+        {/* 운영시간 — 예약 화면의 시간 격자를 만드는 값이라 정책 중 가장 먼저 읽혀야 한다.
+            **두 값 다 "수업이 시작하는 시각"이고 양끝을 포함한다**(9~21 = 13타임, 마지막 수업이
+            21:00 시작). 라벨을 "여는 시간/닫는 시간"으로 쓰면 21시를 마감으로 읽어 실제로는
+            20시까지만 받는 줄 알게 되므로, 라벨과 미리보기 양쪽에서 시작 시각임을 못박는다. */}
+        <div className="col-span-2">
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <Label>첫 수업 시작 시간 (0~23시)</Label>
+              <Input
+                type="number"
+                min={0}
+                max={23}
+                step={1}
+                value={openHour}
+                // 정수로 접는다(ProfileModal 연차 칸과 같은 규약) — "9.5"가 들어오면 아래 범위
+                // 경고가 **역전이 아닌 이유**로 뜨면서 문구가 상황과 어긋난다.
+                onChange={(e) => setOpenHour(Math.round(clamped(e.target.value, 0, 23)))}
+              />
+            </div>
+            <div>
+              <Label>마지막 수업 시작 시간 (0~23시)</Label>
+              <Input
+                type="number"
+                min={0}
+                max={23}
+                step={1}
+                value={closeHour}
+                onChange={(e) => setCloseHour(Math.round(clamped(e.target.value, 0, 23)))}
+              />
+            </div>
+          </div>
+          {hoursOk ? (
+            <p className="mt-1 text-[10.5px] leading-[1.7] text-muted">
+              <b className="text-ink">
+                {hourLabel(openHour)}부터 {hourLabel(closeHour)} 시작까지 · 하루 {slotCount}타임
+              </b>{" "}
+              — 마지막 수업은 {hourLabel(closeHour)}에 <b className="text-ink">시작</b>합니다(문
+              닫는 시각이 아니에요).
+            </p>
+          ) : (
+            <p className="mt-1 text-[11px] text-warn">
+              첫 수업 시간이 마지막 수업 시간보다 빨라야 해요 — 0~23시 사이에서 첫 시간을 마지막보다
+              앞에 두고 입력해야 저장할 수 있어요.
+            </p>
+          )}
+          {/* 정직 고지 — 회원 앱은 아직 09~21을 코드에 박고 있고 스토어 업데이트가 나가야 풀린다. */}
+          <p className="mt-1 text-[10.5px] leading-[1.7] text-muted">
+            바꾼 시간은 데스크·어드민 예약 화면에 바로 적용되고,{" "}
+            <b className="text-ink">회원 앱에는 다음 앱 업데이트부터</b> 반영돼요.
+          </p>
+        </div>
         <div>
           <Label>시간당 예약 용량 (팀, 1~10)</Label>
           <Input
@@ -837,15 +898,20 @@ function PolicyEditForm({ initial }: { initial: CenterPolicy }) {
 
       <Button
         className="mt-2.5 w-full"
-        disabled={updatePolicy.isPending || !holdsValid || changedCount === 0}
+        disabled={updatePolicy.isPending || !holdsValid || !hoursOk || changedCount === 0}
         onClick={() => (raisingCutoff ? setConfirmCutoff(true) : save())}
       >
         <Save className="h-4 w-4" />{" "}
         {updatePolicy.isPending
           ? "저장 중…"
-          : changedCount === 0
-            ? "바뀐 항목 없음"
-            : `저장 (${changedCount}개 항목)`}
+          : // 운영시간이 어긋나면 시간 칸 값이 patch에서 빠져 changedCount가 0이 될 수 있다 —
+            // 그대로면 버튼이 "바뀐 항목 없음"이라고 **틀린 이유**를 말한다(FacilityEditForm의
+            // "신고번호를 입력해주세요"와 같은 자리).
+            !hoursOk
+            ? "운영시간을 확인해주세요"
+            : changedCount === 0
+              ? "바뀐 항목 없음"
+              : `저장 (${changedCount}개 항목)`}
       </Button>
       <p className="mt-2.5 text-[10.5px] text-muted">
         현재 위약금율 {penaltyPct}%(상한 {MAX_PENALTY_PCT}%) · 연 매출 목표{" "}
@@ -915,7 +981,7 @@ function CutoffRaiseNotice({ from, to }: { from: number; to: number }) {
 }
 
 // 컷오프 상향 확인 — 되돌릴 수 없는 결과가 딸린 유일한 정책 저장이라 한 단계를 세운다
-// (가입 요청 승인과 같은 자리). 정책값 자체는 되돌릴 수 있지만, 그 사이에 생긴 원장 항목과
+// (JoinRequests.tsx의 승인 확인 창과 같은 자리). 정책값 자체는 되돌릴 수 있지만, 그 사이에 생긴 원장 항목과
 // 차감된 세션은 정책을 되돌려도 남는다.
 function CutoffRaiseModal({
   from,
@@ -963,6 +1029,203 @@ function CutoffRaiseModal({
   );
 }
 
+// ── 센터 신원(P55, PUT /v1/center {center} — owner 전용) ───────────────────────────────
+
+// 저장 직후 무엇이 달라지는지 — BUSINESS_EFFECT_NOTE·FACILITY_EFFECT_NOTE와 같은 자리.
+// 예약·정산·계약서는 하나도 움직이지 않는다: 바뀌는 건 **화면에 인쇄되는 이름**과 회원 앱이
+// 보여주는 상호·연락처다(GET /v1/public/center, v2.29 — 센터 연결 화면·홈 헤더·마이 탭·다음 예약
+// 카드). 계약서 상호는 옆 카드(사업자 정보)의 사업자명이라는 사실을 함께 말한다 — 두 칸을 같은
+// 것으로 알고 한쪽만 채우는 것이 이 폼에서 제일 하기 쉬운 실수다.
+//
+// 종전 문안은 "회원 앱의 센터 찾기 목록에 뜬다"고 했다 — 그런 목록은 없다(P55는 센터 선택 대신
+// 대기실을 택했다). 앱이 실제로 읽는 자리만 적는다(P56 L10). "다음 앱 업데이트부터"는 운영시간
+// 안내(1022행)와 같은 정직 고지 — 스토어 1.0(4) 이전 빌드는 이 값을 읽지 않는다.
+const CENTER_IDENTITY_EFFECT_NOTE =
+  "어드민 화면 상단과 설정의 센터 이름이 바로 이 값으로 바뀝니다. 회원 앱에서는 센터 연결 화면·홈·마이 탭에 이 상호가 뜨고, 전화·주소는 센터 연결 화면의 연락 카드에 쓰여요(비워 두면 아래 사업자 정보의 전화·주소를 대신 보여줍니다). 계약서·법정 고지에 인쇄되는 상호는 아래 사업자 정보의 사업자명(상호)이에요.";
+
+/**
+ * 센터 신원 편집 폼(P55, PUT /v1/center {center} — owner 전용).
+ *
+ * **3칸을 항상 전부 보낸다**(통 교체 — FacilityEditForm과 같은 규약). 전화·주소는 잘못 적은 값을
+ * 비워서 지우는 일이 실제로 필요하고, 머지였다면 한 번 들어간 오타를 지울 방법이 없다.
+ *
+ * 이름만 필수다(서버 domain.Center.Validate). 전화·주소를 필수로 올리지 않는 이유는 사업자 정보
+ * 폼과 같다 — 아는 칸부터 채우고 저장할 수 있어야 한다. 다만 이름은 빈 값을 서버가 400으로
+ * 거절하므로(빈 이름 저장은 "이름 지우기"가 아니라 그냥 실패다) 화면이 먼저 잠근다.
+ *
+ * baseline을 마운트 시점에 얼리는 이유는 이웃 폼들과 같다: initial은 폴링·창 포커스 재조회로
+ * 움직이는 살아 있는 prop이라, 그대로 비교하면 다른 창의 저장이 "내가 바꾼 것"으로 둔갑한다.
+ */
+function CenterIdentityEditForm({ initial }: { initial: CenterIdentity }) {
+  const updateIdentity = useUpdateCenterIdentity();
+  const nameId = useId();
+  const phoneId = useId();
+  const addressId = useId();
+  const [baseline, setBaseline] = useState<CenterIdentity>(initial);
+  const [name, setName] = useState(initial.name);
+  const [phone, setPhone] = useState(initial.phone);
+  const [address, setAddress] = useState(initial.address);
+  // 저장 성공 문구는 이후 입력이 바뀌면 숨긴다 — 이웃 폼들과 같은 규약.
+  const [touched, setTouched] = useState(false);
+
+  // 서버 domain.Center.Validate 미러. 길이는 **코드 포인트**로 센다(서버 len([]rune(s))) —
+  // s.length(UTF-16)로 세면 이모지가 든 상호에서 서버가 받아주는 값을 화면이 먼저 막는다.
+  const nameLen = [...name.trim()].length;
+  const nameEmpty = name.trim() === "";
+  const nameErr = nameEmpty
+    ? null // 빈 값은 아래 버튼 라벨이 이유를 말한다(빨간 문구를 첫 렌더부터 띄우지 않는다)
+    : nameLen > CENTER_NAME_MAX
+      ? `센터 이름은 ${CENTER_NAME_MAX}자 이내여야 해요`
+      : null;
+  const phoneErr =
+    [...phone.trim()].length > CENTER_PHONE_MAX ? `전화번호는 ${CENTER_PHONE_MAX}자 이내여야 해요` : null;
+  const addressErr =
+    [...address.trim()].length > CENTER_ADDRESS_MAX ? `주소는 ${CENTER_ADDRESS_MAX}자 이내여야 해요` : null;
+  const invalid = nameEmpty || !!nameErr || !!phoneErr || !!addressErr;
+
+  // 공백만 늘린 값은 서버 입장에서 "안 바뀜"(서버 Normalize가 앞뒤 공백을 턴다) — 이웃 폼들과
+  // 같은 trim 비교. 그대로 비교하면 아무것도 달라지지 않는 저장 요청을 열어 주게 된다.
+  const changedCount = [
+    name.trim() !== baseline.name.trim(),
+    phone.trim() !== baseline.phone.trim(),
+    address.trim() !== baseline.address.trim(),
+  ].filter(Boolean).length;
+
+  // 이 창을 연 뒤 다른 창·다른 대표가 센터 신원을 바꿨나 — 통 교체라 지금 저장하면 그쪽 값이
+  // 내 화면의 옛 값으로 덮인다(사업자 정보·시설 신고와 같은 경고 자리).
+  const serverMoved =
+    baseline.name !== initial.name ||
+    baseline.phone !== initial.phone ||
+    baseline.address !== initial.address;
+
+  function save() {
+    if (invalid || changedCount === 0) return;
+    setTouched(false);
+    const sent: CenterIdentity = { name: name.trim(), phone: phone.trim(), address: address.trim() };
+    updateIdentity.mutate(sent, {
+      // 서버가 돌려준 값(GET /v1/center과 같은 모양)이 새 기준선이자 새 화면 값 —
+      // BusinessEditForm과 같은 재장전. 서버가 정규화한 값과 입력칸이 어긋나 방금 저장한 폼이
+      // 곧바로 "바뀐 항목 1개"로 되살아나지 않게 한다.
+      //
+      // 응답에 center 덩어리가 없으면(저장은 받아 주지만 아직 되돌려주지 않는 배포 — 지금 서버는
+      // 상호만 top-level name으로 준다) **방금 보낸 값**을 기준선으로 삼는다. 서버가 200으로
+      // 받아들인 값이라 그대로 두는 편이 정직하다 — 응답에 없다고 빈칸으로 되돌리면 대표는
+      // 전화·주소가 저장되지 않은 줄 알고 다시 입력하고, 저장할 때마다 다시 사라진다.
+      onSuccess: (center) => {
+        const saved = center.center ? centerIdentityOf(center) : sent;
+        setBaseline(saved);
+        setName(saved.name);
+        setPhone(saved.phone);
+        setAddress(saved.address);
+      },
+    });
+  }
+
+  return (
+    <div>
+      <div className="grid grid-cols-2 gap-2">
+        <div className="col-span-2">
+          <Label htmlFor={nameId}>센터 이름(상호) — 필수</Label>
+          <Input
+            id={nameId}
+            value={name}
+            placeholder="라이즈 컨디셔닝 센터"
+            onChange={(e) => {
+              setName(e.target.value);
+              setTouched(true);
+            }}
+          />
+          {nameErr && <p className="mt-1 text-[10.5px] text-danger">{nameErr}</p>}
+        </div>
+        <div>
+          <Label htmlFor={phoneId}>센터 전화 (선택)</Label>
+          <Input
+            id={phoneId}
+            inputMode="tel"
+            value={phone}
+            placeholder="02-1234-5678"
+            onChange={(e) => {
+              setPhone(e.target.value);
+              setTouched(true);
+            }}
+          />
+          {phoneErr && <p className="mt-1 text-[10.5px] text-danger">{phoneErr}</p>}
+        </div>
+        <div>
+          <Label htmlFor={addressId}>센터 주소 (선택)</Label>
+          <Input
+            id={addressId}
+            value={address}
+            placeholder="서울특별시 강남구 …"
+            onChange={(e) => {
+              setAddress(e.target.value);
+              setTouched(true);
+            }}
+          />
+          {addressErr && <p className="mt-1 text-[10.5px] text-danger">{addressErr}</p>}
+        </div>
+      </div>
+
+      {/* 상호가 비어 있다는 사실을 "선택 안 함"이 아니라 **지금 무엇이 안 되고 있는지**로 말한다.
+          이름이 없으면 회원 앱은 앱에 내장된 임시 상호를 찍고, 어드민 화면의 이름도 서버 값이
+          아니라 임시 폴백이다(둘은 같은 문자열 — 등록 전 상태에서 두 화면이 다른 이름을 말하지 않게). */}
+      {baseline.name.trim() === "" && (
+        <div className="mt-2 rounded-[10px] border border-warn/40 bg-warn/10 px-3 py-2 text-[11px] leading-[1.8] text-warn">
+          <TriangleAlert className="mr-1 -mt-0.5 inline h-3.5 w-3.5" />
+          아직 <b>센터 이름이 등록되지 않았어요</b> — 회원 앱의 센터 연결 화면·홈·마이 탭에는
+          앱에 내장된 임시 상호("{CENTER_NAME_FALLBACK}")가 뜹니다. 지금 화면 곳곳에 보이는
+          이름도 서버 값이 아니라 <b>등록 전까지만 쓰는 임시 표시</b>예요.
+        </div>
+      )}
+
+      {serverMoved && (
+        <p className="mt-2 rounded-[10px] border border-warn/40 bg-warn/10 px-3 py-2 text-[11px] leading-[1.8] text-warn">
+          <TriangleAlert className="mr-1 -mt-0.5 inline h-3.5 w-3.5" />이 창을 연 뒤 다른 곳에서
+          센터 정보가 바뀌었어요 — 화면의 값은 그때 것입니다. 저장은{" "}
+          <b>3칸을 통째로 덮어쓰기</b> 때문에 지금 저장하면 그쪽에서 바꾼 값도 화면의 옛 값으로
+          되돌아갑니다. 새로고침으로 최신 값을 먼저 확인해주세요.
+        </p>
+      )}
+      {updateIdentity.isSuccess && !touched && (
+        <p className="mt-2 text-[11px] text-ok">
+          <Check className="mr-1 inline h-3 w-3" />
+          저장됐어요 — {CENTER_IDENTITY_EFFECT_NOTE}
+        </p>
+      )}
+      {/* 서버 400 문구를 그대로 보여준다 — 미러가 놓친 규칙이 있어도 이유가 화면에 남는다.
+          이 배포에 center 덩어리가 아직 없는 서버라면 여기에 "지원하지 않는 필드" 400이 뜬다. */}
+      {updateIdentity.isError && (
+        <p className="mt-2 text-[11px] text-danger">{updateIdentity.error.message}</p>
+      )}
+
+      <Button
+        className="mt-2.5 w-full"
+        disabled={updateIdentity.isPending || invalid || changedCount === 0}
+        onClick={save}
+      >
+        <Save className="h-4 w-4" />{" "}
+        {updateIdentity.isPending
+          ? "저장 중…"
+          : // 이유를 사실대로 말한다 — 이름이 비어 저장이 잠긴 것을 "바뀐 항목 없음"으로 쓰면
+            // 대표는 무엇을 해야 하는지 알 수 없다(FacilityEditForm의 "신고번호를 입력해주세요"와 같은 자리).
+            nameEmpty
+            ? "센터 이름을 입력해주세요"
+            : invalid
+              ? "입력 길이를 확인해주세요"
+              : changedCount === 0
+                ? "바뀐 항목 없음"
+                : `저장 (${changedCount}개 항목)`}
+      </Button>
+      <p className="mt-2.5 text-[10.5px] leading-[1.8] text-muted">
+        여기 적은 이름이 <b className="text-ink">어드민 화면 상단·설정의 센터 이름</b>이 되고,
+        회원이 앱에서 센터를 찾을 때 보이는 이름이에요. 계약서와 법정 고지에 인쇄되는 상호는 아래{" "}
+        <b className="text-ink">사업자 정보의 사업자명(상호)</b>으로, 이 칸과 다를 수 있습니다(간판
+        이름과 사업자등록증의 이름). 저장은 3칸을 통째로 바꾸므로 지운 칸은 실제로 비워집니다.
+      </p>
+    </div>
+  );
+}
+
 // ── 사업자 정보(v2.13, PUT /v1/center {business} — owner 전용) ─────────────────────────
 
 // businessOf — 응답에서 사업자 정보를 꺼내되, **없으면 미등록과 같은 모양으로 접는다**.
@@ -970,7 +1233,7 @@ function CutoffRaiseModal({
 // 타입은 business를 필수로 선언한다(계약이 그렇게 약속한다). 이 한 겹은 그 약속이 깨지는 유일한
 // 창을 위한 것이다: 계약 v2.13 "배포 순서"는 서버 먼저를 요구하는데, 어드민이 먼저 뜨면 응답에
 // business가 없다. 그때 대가가 "사업자 정보 칸이 빈다"가 아니라 **설정 화면 전체가 흰 화면**이라는
-// 게 문제다 — 직원 관리·운영 정책·가입 승인이 같이 죽는다. 접어 두면 그 순간이 장애가 아니라
+// 게 문제다 — 직원 관리·운영 정책·시설 신고가 같이 죽는다. 접어 두면 그 순간이 장애가 아니라
 // "아직 등록 전"으로 보이고, 서버가 뜨는 순간 저절로 낫는다.
 function businessOf(c: Center): CenterBusinessView {
   return c.business ?? EMPTY_BUSINESS;
@@ -1283,7 +1546,218 @@ function BusinessEditForm({ initial }: { initial: CenterBusinessView }) {
   );
 }
 
-function OffdaysModal({ staff, onClose }: { staff: Staff; onClose: () => void }) {
+// ── 체육시설업 신고(P42, PUT /v1/center/facility — owner 전용) ──────────────────────────
+
+// 응답에서 facility 절을 꺼내되, 없으면 **미확인과 같은 모양으로 접는다** — businessOf와 같은
+// 자리다. 이 절은 P42 백엔드와 병렬 작업이라 구서버 응답에 아예 없을 수 있고(P41 세션과 배포가
+// 엇갈리는 창도 같다), 그 순간이 크래시가 아니라 "아직 미확인"으로 보여야 한다 — 기본값
+// unknown이 그 의미와 정확히 일치한다(types.ts EMPTY_FACILITY).
+function facilityOf(c: Center): CenterFacility {
+  return c.facility ?? EMPTY_FACILITY;
+}
+
+// 저장 직후 무엇이 달라지는지 — BUSINESS_EFFECT_NOTE와 같은 자리. 예약·정산은 하나도 움직이지
+// 않고 **다음 계약서 발행**만 이 선언을 따른다(이미 발행·서명된 계약은 그대로다).
+const FACILITY_EFFECT_NOTE =
+  "다음 계약서부터 이 선언을 따라요 — 신고함은 신고번호가 인쇄되고, 신고 대상 아님은 신고번호 행이 빠지고, 미확인은 본문이 발행되지 않습니다.";
+
+// 3단 라디오의 라벨·부연. 순서 고정(기본값 미확인이 맨 위) — 아래로 갈수록 선언의 무게가
+// 커진다(신고함 = 신고번호 필요 · 신고 대상 아님 = 관할 구청 확인 선행).
+const FACILITY_STATUS_OPTIONS: {
+  value: FacilityReportStatus;
+  label: string;
+  hint: string;
+}[] = [
+  {
+    value: "unknown",
+    label: "미확인(기본)",
+    hint: "아직 확인 전이에요 — 이 상태에서는 계약서 본문이 발행되지 않아요.",
+  },
+  {
+    value: "reported",
+    label: "신고함",
+    hint: "체육시설업 신고를 마쳤어요 — 신고번호가 계약서 당사자 표에 인쇄돼요.",
+  },
+  {
+    value: "exempt",
+    label: "신고 대상 아님(확인됨)",
+    hint: "관할 구청 확인을 마쳤어요 — 계약서에서 신고번호 행이 빠져요.",
+  },
+];
+
+/**
+ * 체육시설업 신고 상태 폼(P42, PUT /v1/center/facility — owner 전용).
+ *
+ * **3필드를 항상 전부 보낸다**(통 교체 — 와이어 계약이 바디에 3키를 요구한다). 신고번호는
+ * 상태가 reported가 아니어도 폼 값 그대로 실어 보낸다: 상태를 잠시 바꿨다 되돌려도 입력해 둔
+ * 번호가 사라지지 않고, 서버도 상태에 맞을 때만 계약서에 쓴다.
+ *
+ * baseline을 마운트 시점에 얼리는 이유는 BusinessEditForm과 같다 — initial은 폴링·창 포커스
+ * 재조회로 움직이는 살아 있는 prop이라, 그대로 비교하면 다른 창의 저장이 "내가 바꾼 것"으로
+ * 둔갑한다.
+ */
+function FacilityEditForm({ initial }: { initial: CenterFacility }) {
+  const saveFacility = useSaveFacility();
+  const radioName = useId();
+  const reportNoId = useId();
+  const insuranceId = useId();
+  const [baseline, setBaseline] = useState<CenterFacility>(initial);
+  const [status, setStatus] = useState<FacilityReportStatus>(initial.report_status);
+  const [reportNo, setReportNo] = useState(initial.report_no);
+  const [insurance, setInsurance] = useState(initial.insurance);
+  // 저장 성공 문구는 이후 입력이 바뀌면 숨긴다 — 이웃 폼들과 같은 규약.
+  const [touched, setTouched] = useState(false);
+
+  // 서버 400 미러 — "신고함"인데 신고번호가 비면 저장을 잠근다. 판정을 화면이 앞당길 뿐
+  // 집행자는 서버다(reported + 빈 번호 400).
+  const reportNoMissing = status === "reported" && reportNo.trim() === "";
+
+  // 공백만 늘린 값은 서버 입장에서 "안 바뀜" — BusinessEditForm의 trim 비교와 같은 근거.
+  const changedCount = [
+    status !== baseline.report_status,
+    reportNo.trim() !== baseline.report_no.trim(),
+    insurance.trim() !== baseline.insurance.trim(),
+  ].filter(Boolean).length;
+
+  // 이 창을 연 뒤 다른 창·다른 대표가 신고 상태를 바꿨나 — 통 교체라 지금 저장하면 그쪽 값이
+  // 내 화면의 옛 값으로 덮인다(사업자 정보와 같은 경고 자리).
+  const serverMoved =
+    baseline.report_status !== initial.report_status ||
+    baseline.report_no !== initial.report_no ||
+    baseline.insurance !== initial.insurance;
+
+  function save() {
+    if (reportNoMissing || changedCount === 0) return;
+    setTouched(false);
+    saveFacility.mutate(
+      { report_status: status, report_no: reportNo.trim(), insurance: insurance.trim() },
+      {
+        // 서버가 돌려준 값(200 same shape)이 새 기준선이자 새 화면 값 — BusinessEditForm과
+        // 같은 재장전. 서버가 정규화한 값과 입력칸이 어긋나 "바뀐 항목"이 되살아나지 않게.
+        onSuccess: (f) => {
+          setBaseline(f);
+          setStatus(f.report_status);
+          setReportNo(f.report_no);
+          setInsurance(f.insurance);
+        },
+      },
+    );
+  }
+
+  return (
+    <div>
+      <div className="space-y-1.5">
+        {FACILITY_STATUS_OPTIONS.map((opt) => (
+          <label
+            key={opt.value}
+            className="flex items-start gap-2 rounded-[10px] bg-panel-2 px-3 py-2"
+          >
+            <input
+              type="radio"
+              name={radioName}
+              className="mt-0.5"
+              checked={status === opt.value}
+              onChange={() => {
+                setStatus(opt.value);
+                setTouched(true);
+              }}
+            />
+            <span className="min-w-0">
+              <span className="block text-[12.5px] font-bold">{opt.label}</span>
+              <span className="block text-[10.5px] leading-[1.7] text-muted">{opt.hint}</span>
+            </span>
+          </label>
+        ))}
+      </div>
+
+      {status === "reported" && (
+        <div className="mt-2">
+          <Label htmlFor={reportNoId}>신고번호 (필수)</Label>
+          <Input
+            id={reportNoId}
+            value={reportNo}
+            placeholder="체육시설업 신고증에 적힌 번호"
+            onChange={(e) => {
+              setReportNo(e.target.value);
+              setTouched(true);
+            }}
+          />
+          {reportNoMissing && (
+            <p className="mt-1 text-[10.5px] text-warn">
+              "신고함"을 선택하면 신고번호가 필요해요 — 신고증에 적힌 번호를 입력해야 저장할 수
+              있어요.
+            </p>
+          )}
+        </div>
+      )}
+
+      <div className="mt-2">
+        <Label htmlFor={insuranceId}>보증보험 종류·보장내용 (선택)</Label>
+        <Textarea
+          id={insuranceId}
+          rows={2}
+          value={insurance}
+          placeholder='비워두면 계약서에 "가입하지 않았습니다"로 기재 — 제20조③'
+          onChange={(e) => {
+            setInsurance(e.target.value);
+            setTouched(true);
+          }}
+        />
+      </div>
+
+      {serverMoved && (
+        <p className="mt-2 rounded-[10px] border border-warn/40 bg-warn/10 px-3 py-2 text-[11px] leading-[1.8] text-warn">
+          <TriangleAlert className="mr-1 -mt-0.5 inline h-3.5 w-3.5" />이 창을 연 뒤 다른 곳에서
+          신고 상태가 바뀌었어요 — 화면의 값은 그때 것입니다. 저장은{" "}
+          <b>3칸을 통째로 덮어쓰기</b> 때문에 지금 저장하면 그쪽에서 바꾼 값도 화면의 옛 값으로
+          되돌아갑니다. 새로고침으로 최신 값을 먼저 확인해주세요.
+        </p>
+      )}
+      {saveFacility.isSuccess && !touched && (
+        <p className="mt-2 text-[11px] text-ok">
+          <Check className="mr-1 inline h-3 w-3" />
+          저장됐어요 — {FACILITY_EFFECT_NOTE}
+        </p>
+      )}
+      {/* 서버 400 문구를 그대로 보여준다 — 미러가 놓친 규칙이 있어도 이유가 화면에 남는다. */}
+      {saveFacility.isError && (
+        <p className="mt-2 text-[11px] text-danger">{saveFacility.error.message}</p>
+      )}
+
+      <Button
+        className="mt-2.5 w-full"
+        disabled={saveFacility.isPending || reportNoMissing || changedCount === 0}
+        onClick={save}
+      >
+        <Save className="h-4 w-4" />{" "}
+        {saveFacility.isPending
+          ? "저장 중…"
+          : reportNoMissing
+            ? "신고번호를 입력해주세요"
+            : changedCount === 0
+              ? "바뀐 항목 없음"
+              : `저장 (${changedCount}개 항목)`}
+      </Button>
+      {/* 안내문 근거(P42 결정 1 · P28 — 계약서doc :810-818 각주): 업종 판단은 실태 기준,
+          체력단련장업은 면적 하한 없는 신고 업종, 미신고 영업 처벌은 체육시설법 §38②1,
+          기구 미비치 강습 전용 공간의 포섭은 지자체 유권해석 영역. UI에는 출처 없이 사실만. */}
+      <p className="mt-2.5 text-[10.5px] leading-[1.8] text-muted">
+        업종 판단은 상호가 아니라 시설·운영 <b className="text-ink">실태</b> 기준이에요 —
+        "스튜디오"라는 이름과는 무관합니다.
+        <br />
+        체력단련장업은 면적 하한 없는 <b className="text-ink">신고 업종</b>이에요 — 미신고 영업은
+        1년 이하 징역 또는 1천만원 이하 벌금.
+        <br />
+        기구 없이 강습만 하는 1:1 PT룸은 포섭 여부가 지자체 유권해석 영역이에요 — "신고 대상
+        아님"은 관할 구청에 확인한 뒤 선택하세요.
+        <br />
+        미확인 상태에서는 계약서 본문이 발행되지 않습니다.
+      </p>
+    </div>
+  );
+}
+
+export function OffdaysModal({ staff, onClose }: { staff: Staff; onClose: () => void }) {
   const [offdays, setOffdays] = useState<string[]>(staff.offdays);
   const [newDate, setNewDate] = useState(todayStr());
   const setOffdaysMut = useSetOffdays();
@@ -1309,7 +1783,7 @@ function OffdaysModal({ staff, onClose }: { staff: Staff; onClose: () => void })
     offdays.length !== savedSorted.length || offdays.some((d, i) => d !== savedSorted[i]);
 
   return (
-    <Modal open onClose={onClose} title={`휴무 설정 — ${staff.name}`}>
+    <Modal open onClose={onClose} closeDisabled={setOffdaysMut.isPending} title={`휴무 설정 — ${staff.name}`}>
       <div className="space-y-3">
         <div className="flex gap-2">
           <Input
@@ -1364,7 +1838,7 @@ function OffdaysModal({ staff, onClose }: { staff: Staff; onClose: () => void })
 
 // 원형 아바타 — photo_url이 있으면 이미지, 없거나 로드 실패하면 Staff.color 배경 + 이름 첫 글자
 // 이니셜(계약 v1.6 폴백 규약). URL이 바뀌면 실패 상태를 리셋해 재시도한다(모달 실시간 미리보기).
-function StaffAvatar({
+export function StaffAvatar({
   name,
   color,
   photoUrl,
@@ -1392,7 +1866,7 @@ function StaffAvatar({
     <span
       aria-hidden
       className={`${cls} flex shrink-0 select-none items-center justify-center rounded-full font-extrabold text-white`}
-      style={{ background: color || "#f43f5e" }}
+      style={{ background: color || "#7fa0c4" }}
     >
       {name.charAt(0)}
     </span>
@@ -1400,7 +1874,7 @@ function StaffAvatar({
 }
 
 // 프로필 미등록 판정 — 전 필드가 빈 값(계약 v1.6: profile은 항상 객체·배열은 항상 []).
-function isProfileEmpty(p: StaffProfile): boolean {
+export function isProfileEmpty(p: StaffProfile): boolean {
   return (
     !p.photo_url &&
     !p.title &&
@@ -1474,13 +1948,256 @@ function ChipListEditor({
   );
 }
 
+// ── 트레이너 사진 올리기(POST /v1/staff/{uid}/photo) ────────────────────
+
+// 배포 시차 안내 — 어드민이 서버보다 먼저 올라간 창(CheckinQrCard의 NOT_DEPLOYED_MSG와 같은 자리).
+// 404는 "이 배포에 그 주소가 없다"는 뜻이지 대표가 뭘 잘못한 게 아니다. 화면은 크래시하지 않고
+// 이 문장만 남긴 뒤, 나머지 프로필 칸은 그대로 저장되게 둔다.
+const PHOTO_NOT_DEPLOYED_MSG =
+  "사진 올리기가 아직 서버에 올라가지 않았어요 — 서버가 업데이트되면 바로 쓸 수 있어요. 그때까지 이 창의 다른 정보는 정상적으로 저장됩니다.";
+
+// 업로드 실패 → 한국어. **서버가 준 문구를 최우선으로 그대로 쓴다**(api.ts가 {error}를 message에
+// 담아 준다 — 오프라인·전달 경로 실패도 이미 한국어로 정규화돼 있다). 여기서 덮는 건 서버가
+// 문구를 줄 수 없는 두 경우뿐이다:
+//   404  라우트 자체가 없어 본문이 없다(배포 시차).
+//   413  보통 프록시가 내는 응답이라 우리 서버의 한국어 본문이 아니고, api.ts 폴백은 "잠시 후 다시
+//        시도"라고 말하는데 그건 이 실패에서 **절대 통하지 않는 다음 행동**이다.
+function photoUploadErrorKo(e: unknown): string {
+  if (e instanceof ApiError) {
+    // 라우터 404만 미배포다(api.ts isRouteNotFound) — 그 외 404(예: 퇴사 처리로 사라진 uid)는
+    // 서버 문구를 그대로 쓴다.
+    if (isRouteNotFound(e)) return PHOTO_NOT_DEPLOYED_MSG;
+    if (e.status === 413) {
+      return "사진 용량이 서버 상한을 넘었어요 — 더 작게 찍히거나 잘라 둔 사진으로 다시 올려주세요.";
+    }
+  }
+  return e instanceof Error ? e.message : "사진을 올리지 못했어요 — 잠시 후 다시 시도해주세요.";
+}
+
+// <img src>에 넣어도 되는 값인가. 사진은 이제 서버가 준 https URL이지만, URL 칸 시절에 손으로
+// 입력된 옛 값이 문서에 남아 있을 수 있어 스킴 검사는 유지한다(javascript: 등 주입 차단).
+function safePhotoSrc(url: string): string {
+  return /^https?:\/\//i.test(url) ? url : "";
+}
+
+/**
+ * 사진 컨트롤 — 미리보기(=드롭 존) + [사진 선택] + [사진 지우기].
+ *
+ * 종전에는 "사진 URL" 텍스트 칸 하나였다. 대표가 가진 사진(폰 갤러리·바탕화면 파일)에는 URL이
+ * 없으므로 그 칸으로는 **아무 사진도 넣을 수 없었다** — 어딘가에 먼저 업로드해 줄 사람이 필요했다.
+ * 여기는 데스크톱 브라우저이고, 파일 선택창과 드래그앤드롭이 바로 그 일을 한다.
+ *
+ * 접근성: 실제 동작 경로는 **버튼**이다(파일 입력은 숨겨 두고 버튼이 click을 대신 부른다) —
+ * 드롭 존은 마우스 사용자를 위한 보조 경로지 유일한 경로가 아니다.
+ *
+ * 저장 규약이 다른 이유: 서버가 업로드 응답의 photo_url을 프로필에 함께 저장한다(계약). 그래서
+ * 올리는 즉시 반영이고, 화면은 그 사실을 감추지 않는다. 반대로 **지우기**는 프로필 저장 경로로
+ * 보낸다(빈 photo_url) — 사진만 따로 지우는 동사가 계약에 없고, 있다 해도 "지우기 버튼 = 즉시
+ * 삭제"는 되돌릴 수 없는 1클릭이라 이 집의 관례(저장을 눌러야 반영)와 어긋난다.
+ */
+function TrainerPhotoField({
+  staff,
+  photoUrl,
+  onUploaded,
+  onClear,
+}: {
+  staff: Staff;
+  photoUrl: string;
+  onUploaded: (url: string) => void;
+  onClear: () => void;
+}) {
+  const upload = useUploadStaffPhoto();
+  const fileRef = useRef<HTMLInputElement>(null);
+  const [dragOver, setDragOver] = useState(false);
+  // 브라우저 안에서 축소하다 난 실패(형식·디코드·용량) — 서버 실패와 표시 자리는 같지만
+  // 생애주기가 다르다(뮤테이션 상태에 얹으면 다음 mutate가 지워 버린다).
+  const [prepError, setPrepError] = useState<string | null>(null);
+  const [preparing, setPreparing] = useState(false);
+  // 방금 올린 사진의 축소 전/후 크기 — "왜 이렇게 빨리 올라갔지"에 대한 답이자, 폰 원본을
+  // 그대로 보내지 않았다는 증거다.
+  const [sizeNote, setSizeNote] = useState<{ from: number; to: number } | null>(null);
+
+  const busy = preparing || upload.isPending;
+  const notDeployed = isRouteNotFound(upload.error);
+
+  // 드롭 존을 살짝 빗나간 드롭으로 **브라우저가 그 파일로 이동해 버리는** 사고를 막는다.
+  // 그 순간 이 모달의 미저장 입력(직함·소개문·칩 목록)이 통째로 사라진다 — 사진 한 장 올리려다
+  // 프로필을 다시 쓰게 되는 셈이다. 이 필드가 떠 있는 동안(=프로필 창이 열린 동안)만 건다.
+  useEffect(() => {
+    const swallow = (e: DragEvent) => e.preventDefault();
+    window.addEventListener("dragover", swallow);
+    window.addEventListener("drop", swallow);
+    return () => {
+      window.removeEventListener("dragover", swallow);
+      window.removeEventListener("drop", swallow);
+    };
+  }, []);
+
+  async function handleFile(file: File) {
+    setPrepError(null);
+    setSizeNote(null);
+    upload.reset(); // 지난 실패 문구가 새 시도 위에 남지 않게
+    setPreparing(true);
+    let prepared;
+    try {
+      prepared = await preparePhoto(file);
+    } catch (e) {
+      setPrepError(e instanceof Error ? e.message : "사진을 준비하지 못했어요.");
+      return;
+    } finally {
+      setPreparing(false);
+    }
+    upload.mutate(
+      {
+        uid: staff.uid,
+        body: { image: prepared.base64, content_type: prepared.content_type },
+      },
+      {
+        onSuccess: (res) => {
+          onUploaded(res.photo_url);
+          setSizeNote({ from: prepared.source_bytes, to: prepared.bytes });
+        },
+      },
+    );
+  }
+
+  function onDrop(e: ReactDragEvent) {
+    e.preventDefault();
+    setDragOver(false);
+    if (busy) return;
+    const file = e.dataTransfer.files?.[0];
+    if (!file) {
+      // 브라우저 탭·웹페이지의 이미지를 끌어오면 파일이 아니라 URL/텍스트만 실려 온다.
+      setPrepError(
+        "여기에 놓인 건 사진 파일이 아니에요 — 폴더에서 사진 파일을 끌어다 놓거나 [사진 선택]으로 골라주세요.",
+      );
+      return;
+    }
+    void handleFile(file);
+  }
+
+  return (
+    <div className="flex flex-wrap items-start gap-3">
+      {/* 미리보기 = 드롭 존. 사진이 없으면 색상 이니셜 아바타가 그대로 미리보기다. */}
+      <div
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (!busy) setDragOver(true);
+        }}
+        // 아바타·안내문 같은 **자식 위로 옮겨가도** dragleave가 난다 — 그대로 끄면 존 안에서
+        // 마우스를 움직이는 동안 강조가 깜빡인다. 진짜로 존 밖으로 나갔을 때만 끈다.
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false);
+        }}
+        onDrop={onDrop}
+        className={`flex w-[132px] shrink-0 flex-col items-center gap-1.5 rounded-[12px] border border-dashed px-3 py-3 text-center transition ${
+          dragOver ? "border-brand bg-brand/10" : "border-line bg-panel-2"
+        }`}
+      >
+        <StaffAvatar
+          name={staff.name}
+          color={staff.color}
+          photoUrl={safePhotoSrc(photoUrl)}
+          size="lg"
+        />
+        <span className={`text-[10.5px] leading-[1.6] ${dragOver ? "text-brand" : "text-muted"}`}>
+          {dragOver ? "여기에 놓으세요" : "사진을 여기로 끌어다 놓아도 돼요"}
+        </span>
+      </div>
+
+      <div className="min-w-[220px] flex-1">
+        <Label>프로필 사진 (비우면 색상 이니셜 아바타)</Label>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => fileRef.current?.click()}
+          >
+            <ImagePlus className="h-3.5 w-3.5" />{" "}
+            {preparing ? "사진 준비 중…" : upload.isPending ? "올리는 중…" : "사진 선택"}
+          </Button>
+          {photoUrl !== "" && (
+            <Button size="sm" variant="outline" className="text-danger" disabled={busy} onClick={onClear}>
+              <Trash2 className="h-3.5 w-3.5" /> 사진 지우기
+            </Button>
+          )}
+        </div>
+        {/* 같은 파일을 다시 고르는 경우(실패 후 재시도)에도 change가 나도록 값을 비운다. */}
+        <input
+          ref={fileRef}
+          type="file"
+          accept="image/*"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = "";
+            if (file) void handleFile(file);
+          }}
+        />
+        <p className="mt-1.5 text-[10.5px] leading-[1.7] text-muted">
+          폰에서 옮겨 둔 사진이나 컴퓨터 폴더의 사진을 그대로 올릴 수 있어요. 올리기 전에 브라우저가
+          긴 변 {PHOTO_MAX_SIDE}px로 줄여 보내니 원본이 커도 괜찮아요.
+        </p>
+        {sizeNote && !upload.isError && (
+          <p className="mt-1 text-[11px] text-ok">
+            <Check className="mr-1 inline h-3 w-3" />
+            사진이 저장됐어요 — {formatBytes(sizeNote.from)} → {formatBytes(sizeNote.to)}로 줄여
+            올렸습니다.
+          </p>
+        )}
+        {prepError && <p className="mt-1 text-[11px] text-danger">{prepError}</p>}
+        {upload.isError && (
+          <p
+            className={`mt-1 text-[11px] ${
+              notDeployed ? "rounded-[10px] border border-warn/40 bg-warn/10 px-3 py-2 leading-[1.8] text-warn" : "text-danger"
+            }`}
+          >
+            {notDeployed && <TriangleAlert className="mr-1 -mt-0.5 inline h-3.5 w-3.5" />}
+            {photoUploadErrorKo(upload.error)}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
 // 트레이너 프로필 편집(v1.6) — PUT /v1/staff/{uid}/profile은 "통 교체" 시맨틱: 폼 상태 전체를
 // 항상 전송한다(머지 아님). 전부 비우고 저장하면 자연스럽게 "프로필 지우기"가 된다.
 // 범위 위반(URL http(s)·직함 40자·연차 0~50·소개 500자·배열 20개/80자)은 서버 400 한국어
 // 메시지를 그대로 인라인 표시 — 클라이언트는 maxLength·클램프로 선차단만 돕는다.
-function ProfileModal({ staff, onClose }: { staff: Staff; onClose: () => void }) {
+//
+// photoEditable — 사진 컨트롤을 그릴지. 프로필 PUT은 본인 트레이너도 되지만 **사진 업로드는
+// owner 전용**이다(service_staff_photo.go `!p.IsOwner()` — 센터 공용 버킷에 쓰는 일이라 되돌리는
+// 수단·비용이 대표에게 있다). 트레이너의 자기 편집(MyProfile.tsx)에서는 false로 넘겨, 눌러보고
+// 403을 받는 [사진 선택]을 만들지 않고 그 사실을 문장으로 말한다. 사진 값은 손대지 않은 채
+// 그대로 다시 실어 보낸다(통 교체라 빼면 지워진다 — 서버는 지워진 우리 파일을 실제로 파기한다, v2.31).
+// 퇴사 행(직원 표)에서도 false다 — 서버가 퇴사자 업로드를 400으로 막는다(퇴사가 파기한 사진을 실수로
+// 되살리지 않기 위해). 어느 이유로 잠겼는지는 staff.status로 가려 문장을 고른다.
+//
+// clearable — 업로드는 막혀도 [사진 지우기](빈 photo_url PUT)는 열어 둘지. 퇴사 행이 true다: 퇴사자
+// 프로필 PUT은 서버가 허용하고, 이 배포 이전에 퇴사해 파일이 남은 스태프(또는 미구성 서버가 파기를
+// 건너뛴 건)를 대표가 정리할 유일한 어드민 경로다 — 서버가 파일까지 지운다(v2.31). MyProfile(트레이너
+// 본인)은 photoEditable=false만 넘기고 clearable은 기본값(=photoEditable, false)이다: 사진은 대표의 것이라
+// 본인이 지울 수도 없어야 한다. 프롭 이름을 uploadable로 바꾸지 않은 이유는 MyProfile 호출부가 이
+// 체인의 파일 범위 밖이라서다(뜻은 "업로드 가능"이다).
+export function ProfileModal({
+  staff,
+  onClose,
+  photoEditable = true,
+  clearable = photoEditable,
+}: {
+  staff: Staff;
+  onClose: () => void;
+  photoEditable?: boolean;
+  clearable?: boolean;
+}) {
   const updateProfile = useUpdateStaffProfile();
   const [photoUrl, setPhotoUrl] = useState(staff.profile.photo_url);
+  // **서버에 지금 저장돼 있는** 사진 주소. staff prop은 목록에서 클릭한 순간의 스냅샷이라
+  // 업로드로 서버 값이 바뀌어도 따라오지 않는다 — "지우기를 눌렀는데 아직 저장 전"을 판정하려면
+  // 살아 있는 기준선이 따로 필요하다.
+  const [savedPhotoUrl, setSavedPhotoUrl] = useState(staff.profile.photo_url);
   const [title, setTitle] = useState(staff.profile.title);
   const [careerYears, setCareerYears] = useState(staff.profile.career_years);
   const [specialties, setSpecialties] = useState<string[]>(staff.profile.specialties);
@@ -1489,10 +2206,9 @@ function ProfileModal({ staff, onClose }: { staff: Staff; onClose: () => void })
   const [bio, setBio] = useState(staff.profile.bio);
 
   const trimmedUrl = photoUrl.trim();
-  // 서버와 동일한 스킴 검사(http/https만 — javascript: 등 주입 차단). 서버도 대소문자 무시로
-  // 검사하므로 이 정규식(i 플래그)과 판정이 일치한다. 위반 URL은 미리보기 <img src>에도 넣지
-  // 않고 이니셜 폴백을 보여주며, 저장 버튼도 잠근다(서버 400 왕복 방지).
-  const urlSchemeBad = trimmedUrl !== "" && !/^https?:\/\//i.test(trimmedUrl);
+  // 사진을 지웠지만 아직 저장 전 — 업로드는 즉시 반영인데 지우기는 저장이 필요하다는
+  // 비대칭이 이 화면의 유일한 함정이라, 그 상태를 화면이 직접 말한다.
+  const photoCleared = (photoEditable || clearable) && savedPhotoUrl !== "" && trimmedUrl === "";
 
   function save() {
     updateProfile.mutate(
@@ -1513,29 +2229,76 @@ function ProfileModal({ staff, onClose }: { staff: Staff; onClose: () => void })
   }
 
   return (
-    <Modal open onClose={onClose} title={`프로필 편집 — ${staff.name}`} wide>
+    <Modal open onClose={onClose} closeDisabled={updateProfile.isPending} title={`프로필 편집 — ${staff.name}`} wide>
       <div className="space-y-3">
-        <div className="flex items-center gap-3">
-          <StaffAvatar
-            name={staff.name}
-            color={staff.color}
-            photoUrl={urlSchemeBad ? "" : trimmedUrl}
-            size="lg"
+        {photoEditable ? (
+          <TrainerPhotoField
+            staff={staff}
+            photoUrl={trimmedUrl}
+            onUploaded={(url) => {
+              setPhotoUrl(url);
+              setSavedPhotoUrl(url);
+            }}
+            onClear={() => setPhotoUrl("")}
           />
-          <div className="min-w-0 flex-1">
-            <Label htmlFor="pf-photo-url">사진 URL (http/https · 비우면 색상 이니셜 아바타)</Label>
-            <Input
-              id="pf-photo-url"
-              type="url"
-              value={photoUrl}
-              maxLength={2048}
-              placeholder="https://example.com/photo.jpg"
-              onChange={(e) => setPhotoUrl(e.target.value)}
-            />
+        ) : (
+          /* 읽기 전용 사진 — 서버가 막는 동사(대표 아님 · 퇴사자)라 컨트롤 대신 사실을 적는다. */
+          <div className="flex flex-wrap items-start gap-3">
+            <div className="flex w-[132px] shrink-0 items-center justify-center rounded-[12px] border border-line bg-panel-2 px-3 py-3">
+              <StaffAvatar
+                name={staff.name}
+                color={staff.color}
+                photoUrl={safePhotoSrc(trimmedUrl)}
+                size="lg"
+              />
+            </div>
+            <div className="min-w-[220px] flex-1">
+              <Label>프로필 사진</Label>
+              {isStaffActive(staff) ? (
+                <p className="text-[10.5px] leading-[1.7] text-muted">
+                  사진은 <b className="text-ink">대표만 올리거나 바꿀 수 있어요</b> — 서버가 센터
+                  공용 저장소 쓰기를 대표에게만 허용합니다. 바꾸고 싶은 사진이 있으면 대표에게
+                  보내주세요. 아래 칸들은 여기서 바로 고칠 수 있고, 저장해도 사진은 그대로예요.
+                </p>
+              ) : savedPhotoUrl === "" ? (
+                /* 서버가 퇴사 때 파기했다(불변식: 빈 URL ⇔ 이 스태프 명의의 우리 파일 없음). 문장의 명사는
+                   서버 400("퇴사 처리된 스태프의 사진은 …")과 같은 '스태프'다. */
+                <p className="text-[10.5px] leading-[1.7] text-muted">
+                  <b className="text-ink">퇴사 처리된 스태프의 사진은 올릴 수 없어요</b> — 재입사 처리 후
+                  올려주세요. 퇴사 때 업로드했던 사진 파일은 삭제됐어요. 아래 칸들은 여기서 고칠 수
+                  있고, 저장해도 사진 칸은 그대로예요.
+                </p>
+              ) : (
+                /* 값이 남아 있다 = 이 배포 이전에 퇴사해 파기를 지나지 않았거나, 외부 주소이거나, 서버가
+                   미구성이라 파기를 건너뛴 건. "삭제됐어요"라고 말하면 거짓이다 — 남은 사실과 정리 경로
+                   ([사진 지우기] → 저장, 서버가 우리 파일이면 파일까지 지운다)를 말한다. */
+                <div className="text-[10.5px] leading-[1.7] text-muted">
+                  <p>
+                    <b className="text-ink">이전 방식으로 남았거나 외부 주소인 사진이에요</b> —{" "}
+                    <b className="text-ink">[사진 지우기]</b> 후 저장하면 파일도 삭제돼요(외부 주소면
+                    주소만 지워져요). 퇴사 처리된 스태프의 사진은 새로 올릴 수 없어요 — 재입사 처리 후
+                    올려주세요.
+                  </p>
+                  {clearable && trimmedUrl !== "" && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="mt-1.5 text-danger"
+                      onClick={() => setPhotoUrl("")}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" /> 사진 지우기
+                    </Button>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
-        </div>
-        {urlSchemeBad && (
-          <p className="text-[11px] text-warn">사진 URL은 http:// 또는 https:// 로 시작해야 해요.</p>
+        )}
+        {photoCleared && (
+          <p className="text-[11px] text-warn">
+            사진을 뺐어요 — <b>아래 저장을 눌러야</b> 실제로 지워집니다(그 전까지는 기존 사진이
+            그대로예요). 지우면 색상 이니셜 아바타로 돌아갑니다.
+          </p>
         )}
 
         <div className="grid grid-cols-2 gap-2">
@@ -1600,12 +2363,18 @@ function ProfileModal({ staff, onClose }: { staff: Staff; onClose: () => void })
         {updateProfile.isError && (
           <p className="text-[11px] text-danger">{updateProfile.error.message}</p>
         )}
-        <Button className="w-full" disabled={updateProfile.isPending || urlSchemeBad} onClick={save}>
+        <Button className="w-full" disabled={updateProfile.isPending} onClick={save}>
           <Save className="h-4 w-4" /> {updateProfile.isPending ? "저장 중…" : "저장"}
         </Button>
         <p className="text-[10.5px] text-muted">
           프로필은 회원 열람 전제의 공개 정보예요(정산 정보와 무관). 모든 칸을 비우고 저장하면
-          프로필이 지워집니다. 사진 업로드는 준비 중 — 지금은 이미지 주소(URL)만 지원해요.
+          프로필이 지워집니다{photoEditable || clearable ? "" : "(사진은 남아요)"}.{" "}
+          {photoEditable && (
+            <>
+              <b className="text-ink">사진만 규약이 달라요</b> — 고르는 즉시 올라가 저장되고, 나머지
+              칸은 저장을 눌러야 반영됩니다.
+            </>
+          )}
         </p>
       </div>
     </Modal>
@@ -1631,6 +2400,9 @@ interface InviteResult {
   name: string;
   email: string;
   mailError: string | null; // null = 메일까지 정상 발송
+  // 최초 비밀번호(계약 v2.36). 서버가 이번 요청으로 **계정을 새로 만들었을 때만** 채워진다 —
+  // 비어 있으면 재초대·재고용이라 그 사람이 쓰던 비밀번호가 살아 있다.
+  initialPassword?: string;
 }
 
 // 초대 = ① 계정 생성(POST /v1/staff) + ② 비밀번호 설정 메일, 2단 플로우. 서버는 임시 비밀번호로
@@ -1683,7 +2455,7 @@ function InviteStaffModal({ onClose }: { onClose: () => void }) {
     setBusy(true);
     setError(null);
     try {
-      await createStaff.mutateAsync({
+      const created = await createStaff.mutateAsync({
         name: trimmedName,
         email: normalizedEmail,
         role,
@@ -1701,12 +2473,18 @@ function InviteStaffModal({ onClose }: { onClose: () => void }) {
       // 이 줄부터는 무슨 일이 있어도 "계정은 만들어진" 상태다 — 아래 실패를 초대 실패로 되돌리지 않는다.
       try {
         await sendPasswordResetEmail(auth, normalizedEmail);
-        setResult({ name: trimmedName, email: normalizedEmail, mailError: null });
+        setResult({
+          name: trimmedName,
+          email: normalizedEmail,
+          mailError: null,
+          initialPassword: created.initial_password,
+        });
       } catch (e) {
         setResult({
           name: trimmedName,
           email: normalizedEmail,
-          mailError: e instanceof FirebaseError ? e.code : e instanceof Error ? e.message : "unknown",
+          mailError: mailErrorKo(e),
+          initialPassword: created.initial_password,
         });
       }
     } catch (e) {
@@ -1717,7 +2495,7 @@ function InviteStaffModal({ onClose }: { onClose: () => void }) {
   }
 
   return (
-    <Modal open onClose={onClose} title="트레이너 초대">
+    <Modal open onClose={onClose} closeDisabled={busy} title="트레이너 초대">
       {result ? (
         <div className="space-y-3">
           {result.mailError === null ? (
@@ -1728,8 +2506,9 @@ function InviteStaffModal({ onClose }: { onClose: () => void }) {
           ) : (
             <>
               <p className="text-[12.5px] text-warn">
-                <b>{result.name}</b> 님의 계정은 만들어졌지만 메일 발송에 실패했어요. 로그인 화면의
-                "비밀번호를 잊으셨나요"로 재발송할 수 있어요.
+                <b>{result.name}</b> 님의 계정은 만들어졌지만 메일 발송에 실패했어요. 아래 비밀번호로
+                바로 로그인할 수 있고, 메일이 필요하면 본인이 로그인 화면의 "비밀번호를 잊으셨나요"를
+                누르면 됩니다.
               </p>
               <p className="text-[10.5px] text-muted">
                 발송 실패 사유: {result.mailError} · 초대를 다시 누르지는 마세요 — 계정이 이미 있어
@@ -1737,6 +2516,14 @@ function InviteStaffModal({ onClose }: { onClose: () => void }) {
               </p>
             </>
           )}
+
+          {/* v2.36 — 메일이 스팸함으로 가거나 도메인 메일이 막힌 곳에서도 초대가 완결되도록,
+              최초 비밀번호를 화면에서 읽어 구두로 전달할 수 있게 한다. 메일 경로는 그대로다. */}
+          <InitialPasswordNotice
+            email={result.email}
+            password={result.initialPassword}
+            who={role === "owner" ? "대표" : "트레이너"}
+          />
           <Button className="w-full" variant="outline" onClick={onClose}>
             닫기
           </Button>
@@ -1833,8 +2620,8 @@ function InviteStaffModal({ onClose }: { onClose: () => void }) {
           <p className="text-[10.5px] text-muted">
             초대하면 계정이 만들어지고 그 이메일로 비밀번호 설정 메일이 갑니다 — 임시 비밀번호를
             사람 손으로 전달하지 않아요. 정산은 비워둬도 되고, 휴무·프로필은 초대 후 직원 표에서
-            설정하세요. 퇴사한 직원을 같은 이메일로 다시 초대하면 재입사로 처리되고 프로필·휴무가
-            그대로 복원됩니다(직원 표의 "재입사" 버튼과 같은 결과예요).
+            설정하세요. 퇴사한 직원을 같은 이메일로 다시 초대하면 재입사로 처리되고 프로필(사진 제외 —
+            퇴사 때 삭제돼요)·휴무가 그대로 복원됩니다(직원 표의 "재입사" 버튼과 같은 결과예요).
           </p>
         </div>
       )}
@@ -1864,7 +2651,7 @@ function StaffEditModal({
   // 본인 정정이면 헤더 이름도 함께 갱신해야 한다 — 아래 onSuccess 참고.
   const { me, refreshMe } = useAuth();
   const [name, setName] = useState(staff.name);
-  const [color, setColor] = useState(staff.color || "#f43f5e");
+  const [color, setColor] = useState(staff.color || "#7fa0c4");
   const [role, setRole] = useState<StaffRole>(staff.role);
   const [payoutType, setPayoutType] = useState<PayoutType>(staff.payout.type);
   // rate는 0~1 소수 규약 — 입력은 %로 받고 저장 시 /100(InviteStaffModal·PolicyEditForm과 동일).
@@ -1912,7 +2699,7 @@ function StaffEditModal({
   const inputsOk = nameOk && colorOk && (!showPayout || payoutOk);
 
   return (
-    <Modal open onClose={onClose} title={`직원 정정 — ${staff.name}`}>
+    <Modal open onClose={onClose} closeDisabled={updateStaff.isPending} title={`직원 정정 — ${staff.name}`}>
       <div className="space-y-3">
         <div className="grid grid-cols-2 gap-2">
           <div>
@@ -1930,7 +2717,7 @@ function StaffEditModal({
               <input
                 id="se-color"
                 type="color"
-                value={colorOk ? normalizedColor : "#f43f5e"}
+                value={colorOk ? normalizedColor : "#7fa0c4"}
                 onChange={(e) => setColor(e.target.value)}
                 className="h-[38px] w-11 shrink-0 rounded-[10px] border border-line bg-panel-2"
                 aria-label="식별 색상 선택"
@@ -2066,7 +2853,7 @@ function TransferStaffModal({
       .map(toBookingRef)
       .sort((a, b) => a.slot_key.localeCompare(b.slot_key));
     return (
-      <Modal open onClose={onClose} title={`담당 이관 — ${from.name}`}>
+      <Modal open onClose={onClose} closeDisabled={transfer.isPending} title={`담당 이관 — ${from.name}`}>
         <div className="space-y-3">
           <p className="text-[12.5px] text-ok">
             <Check className="mr-1 inline h-3.5 w-3.5" />
@@ -2109,7 +2896,7 @@ function TransferStaffModal({
   }
 
   return (
-    <Modal open onClose={onClose} title={`담당 이관 — ${from.name}`}>
+    <Modal open onClose={onClose} closeDisabled={transfer.isPending} title={`담당 이관 — ${from.name}`}>
       <div className="space-y-3">
         <p className="text-[11.5px] text-muted">
           <b className="text-ink">{from.name}</b> 님의 담당 회원 · 유효한 회원권 · 고정 스케줄 · 예정된
@@ -2329,7 +3116,7 @@ function DeactivateStaffModal({
   }
 
   return (
-    <Modal open onClose={onClose} title={`퇴사 처리 — ${staff.name}`}>
+    <Modal open onClose={onClose} closeDisabled={deactivate.isPending} title={`퇴사 처리 — ${staff.name}`}>
       <div className="space-y-3">
         <div>
           <Label htmlFor="dc-left-at">퇴사일</Label>
@@ -2342,7 +3129,8 @@ function DeactivateStaffModal({
           />
           <p className="mt-1 text-[10.5px] text-muted">
             지난 날짜로 소급 입력할 수 있어요(기본 오늘). 처리 즉시 로그인 계정이 잠기고 대표·트레이너
-            권한이 회수됩니다 — 과거 정산·원장·수업 기록은 그대로 남아요.
+            권한이 회수되며, 업로드한 프로필 사진 파일은 삭제됩니다 — 과거 정산·원장·수업 기록은 그대로
+            남아요.
           </p>
         </div>
 
@@ -2406,7 +3194,8 @@ function DeactivateStaffModal({
         </Button>
         <p className="text-[10.5px] text-muted">
           계정을 지우지 않습니다 — 원장(잔여 세션의 유일한 출처)과 정산 비교표가 이 계정을 참조하고
-          있고, 근로자 명부·정산 기록에는 법정 보존 의무가 있어요. 재입사도 언제든 가능합니다.
+          있고, 근로자 명부·정산 기록에는 법정 보존 의무가 있어요. 재입사도 언제든 가능합니다 — 다만
+          재입사하면 프로필 사진은 비어 있어 다시 올려야 해요.
         </p>
       </div>
     </Modal>
@@ -2419,7 +3208,7 @@ function DeactivateStaffModal({
 function ReactivateStaffModal({ staff, onClose }: { staff: Staff; onClose: () => void }) {
   const reactivate = useReactivateStaff();
   return (
-    <Modal open onClose={onClose} title={`재입사 — ${staff.name}`}>
+    <Modal open onClose={onClose} closeDisabled={reactivate.isPending} title={`재입사 — ${staff.name}`}>
       <div className="space-y-3">
         <p className="text-[12.5px]">
           <b>{staff.name}</b> 님을 다시 재직 상태로 되돌립니다 — 로그인 계정이 열리고{" "}
@@ -2427,7 +3216,8 @@ function ReactivateStaffModal({ staff, onClose }: { staff: Staff; onClose: () =>
         </p>
         <p className="text-[10.5px] text-muted">
           담당은 자동으로 돌아오지 않습니다. 퇴사 전에 넘긴 회원·회원권은 인수자에게 남아 있어요 —
-          필요하면 재입사 후 "담당 이관"으로 다시 넘겨주세요.
+          필요하면 재입사 후 "담당 이관"으로 다시 넘겨주세요. 프로필 사진은 퇴사 때 삭제되어 복원되지
+          않아요 — 필요하면 프로필에서 다시 올려주세요.
         </p>
         {reactivate.isError && (
           <p className="text-[11px] text-danger">{reactivate.error.message}</p>

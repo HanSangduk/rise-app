@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // Firebase 설정(google-services.json) 처리 — 버전은 settings.gradle.kts에서 관리.
@@ -6,9 +8,23 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+// 릴리스 서명(P46) — android/key.properties가 있으면 그 keystore로 서명한다.
+// 파일 생성은 store/scripts/make-keystore.sh, 파일 자체는 .gitignore 대상(비밀).
+// 없으면 debug 키 폴백 — `flutter run --release` 로컬 확인은 계속 되지만, 그 산출물은
+// Play에 올라가지 않는다(업로드 시 서명 불일치로 거부).
+//
+// **android {} 블록 밖**이어야 한다: 그 안에서는 `java`가 Android DSL 쪽으로 해석돼
+// `java.util.Properties`가 "Unresolved reference 'util'"로 깨진다(실측, P46).
+val keystoreProperties = Properties()
+val keystorePropertiesFile = rootProject.file("key.properties")
+val hasReleaseKeystore = keystorePropertiesFile.exists()
+if (hasReleaseKeystore) {
+    keystorePropertiesFile.inputStream().use { keystoreProperties.load(it) }
+}
+
 android {
-    // Firebase 콘솔 등록 패키지와 일치해야 한다 (rize-218c1 / ai.stra.rize).
-    namespace = "ai.stra.rize"
+    // Firebase 콘솔 등록 패키지와 일치해야 한다 (rize-218c1 / com.han.rise).
+    namespace = "com.han.rise"
     // Flutter 3.44 기본값은 36인데 permission_handler_android 14.0.0(= permission_handler
     // 13.0.1이 끌고 오는 버전)이 자기 모듈을 compileSdk 37로 컴파일한다. 프로젝트가 36에
     // 머무르면 Flutter Gradle 플러그인이 "plugin(s) require a higher Android SDK version"
@@ -24,7 +40,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "ai.stra.rize"
+        applicationId = "com.han.rise"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         // Flutter 3.44 기본 minSdk=24 — Firebase Auth 요구(23 이상) 충족.
@@ -34,11 +50,31 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                keyAlias = keystoreProperties["keyAlias"] as String
+                keyPassword = keystoreProperties["keyPassword"] as String
+                storeFile = rootProject.file(keystoreProperties["storeFile"] as String)
+                storePassword = keystoreProperties["storePassword"] as String
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
+            // R8 규칙(P46) — ML Kit이 쓰지 않는 언어 인식기를 참조해 릴리스 빌드가
+            // "Missing classes detected while running R8"으로 죽었다. 규칙과 근거는
+            // android/proguard-rules.pro. 디버그에서는 R8이 안 돌아 안 드러난다.
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                rootProject.file("proguard-rules.pro"),
+            )
         }
     }
 }

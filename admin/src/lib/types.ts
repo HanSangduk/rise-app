@@ -7,7 +7,11 @@
 // [가정 4](GET /v1/center)는 v1.4 기능 패치로 계약 확정 — 백엔드 실응답 형태로 교체했다.
 // 나머지 [가정 1~3]은 백엔드 실장 시 반드시 대조·확정 필요(README.md 갭 목록에도 동일 내용 기록).
 
-export type Role = "owner" | "trainer" | "member";
+// superadmin — 교차 센터 **관리 평면 전용** 롤(멀티센터 Phase A/B, 계약 v2.16). 센터 소속이
+// 없고(center_id: ""), 서버가 `/v1/admin/*`과 `/v1/me` 외의 모든 경로를 403으로 막는다.
+// 그래서 어드민도 **일상 운영 화면을 아예 그리지 않는다** — 눌러보고 403을 받는 UI를 만들지
+// 않는다는 이 저장소의 규약이 여기서는 화면 전체 단위로 적용된다(App.tsx의 셸 분기).
+export type Role = "owner" | "trainer" | "member" | "superadmin";
 
 export type Weekday = "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun";
 export const WEEKDAY_LABEL: Record<Weekday, string> = {
@@ -97,6 +101,9 @@ export interface Pass {
   valid_until: string;
   status: PassStatus;
   holds: PassHold[];
+  // v2.37(P73): 환불 마감이 정산한 실제 환불액(원)·마감 시각. 환불 전·구서버 문서엔 없다(omitempty).
+  refunded_amount?: number;
+  refunded_at?: string;
 }
 
 // ── Ledger(세션 원장) ───────────────────────────────────────────────────
@@ -254,6 +261,21 @@ export interface StaffProfile {
   bio: string; // 소개문 ≤500자
 }
 
+// 트레이너 사진 업로드 — POST /v1/staff/{uid}/photo(owner 전용).
+// 요청 {image: base64, content_type} → 응답 {photo_url}. 서버가 **프로필에도 함께 저장**하므로
+// 업로드 한 번으로 끝난다(이어서 PUT /profile을 부를 필요가 없다 — 부르면 같은 값을 두 번 쓴다).
+//
+// 그래서 이 창의 "사진"만 저장 규약이 다르다: 사진은 올리는 즉시 반영되고, 나머지 칸은 저장
+// 버튼을 눌러야 반영된다. 화면이 그 비대칭을 문장으로 말한다(ProfileModal 하단 안내).
+export interface StaffPhotoUploadRequest {
+  image: string; // data: 접두사 없는 base64
+  content_type: "image/jpeg" | "image/png" | "image/webp";
+}
+
+export interface StaffPhotoUploadResult {
+  photo_url: string;
+}
+
 // v2.0(P08 직원 생애주기): 하드 삭제 대신 상태 전이. "inactive"만이 명시적 퇴사이고
 // 필드 부재·빈 값은 재직으로 읽는다(서버 domain.Staff.IsActive와 동형 — format.ts isStaffActive).
 export type StaffStatus = "active" | "inactive";
@@ -266,11 +288,25 @@ export interface Staff {
   payout: Payout;
   offdays: string[];
   profile: StaffProfile; // v1.6 — GET /v1/staff 응답에 항상 포함(하위호환 추가)
+  // 로그인 ID(v2.36). **owner에게만** 전원 분이 오고, 트레이너는 자기 것만, 회원에게는 오지
+  // 않는다(서버 ListStaff 마스킹 — 이 목록은 회원 앱의 코치 소개도 함께 쓴다).
+  // 없을 수 있는 두 경우가 같은 모양이다: 마스킹됐거나, v2.36 이전에 만들어진 레코드거나.
+  // 그래서 화면은 빈 값을 "이메일 없음"이 아니라 **"모름"**으로 그려야 한다.
+  email?: string;
   // v2.0 — GET /v1/staff는 inactive도 계속 반환한다(이름 해석을 잃으면 회원·스케줄·정산의
   // uid 참조가 통째로 붕괴한다). 필터는 클라이언트가 이 필드로 한다.
   status: StaffStatus;
   // 퇴사 시각(RFC3339). 서버가 기록하며 inactive일 때만 실린다(백엔드 omitempty).
   left_at?: string | null;
+}
+
+/** POST /v1/staff 응답(계약 v2.36) — Staff의 모든 필드가 **최상위 그대로** 오고 한 칸이 늘었다.
+ *  서버가 *domain.Staff를 임베딩해 직렬화하므로 구버전 파싱이 그대로 동작한다.
+ *
+ *  initial_password는 **새로 만든 계정에만** 실린다. 비어 있으면 재초대·재고용이라 그 사람이
+ *  이미 쓰던 비밀번호가 살아 있다는 뜻이다(CenterCreated와 같은 규약). */
+export interface StaffCreated extends Staff {
+  initial_password?: string;
 }
 
 // v2.0 PUT /v1/staff/{uid} — **머지 시맨틱**(보낸 필드만 갱신). status는 의도적으로 없다:
@@ -341,6 +377,8 @@ export interface StaffTransferResult {
 // color 생략 = 서버가 기본색 배정 · payout 생략 = 미설정(대표는 정산 개념이 없어 항상 생략).
 // 비밀번호는 서버가 임시로 만들고 응답에 담지 않는다 — 초대는 클라이언트가 이어 보내는
 // 비밀번호 설정 메일(sendPasswordResetEmail)로 완결된다(Settings.tsx InviteStaffModal).
+// v2.36부터는 그 응답이 **최초 비밀번호(initial_password)도 함께** 싣는다(StaffCreated) —
+// 메일이 스팸함으로 가거나 도메인 메일이 막힌 곳에서도 구두로 전달할 수 있게.
 export interface CreateStaffRequest {
   name: string;
   email: string;
@@ -375,6 +413,11 @@ export interface Contract {
   signer_ip: string | null;
   sha256: string | null;
   pdf_path: string | null;
+  // v2.36에서 타입에 들여왔다(P71). 서버 domain.Contract는 처음부터 omitempty 없이 항상
+  // 내려보내는데 어드민 타입에만 없어서, 계약 목록이 **본문이 찍혔는지**를 알 수 없었다.
+  // 빈 문자열 = 스탬프 전(요약 고지만 나간 상태) — 발급 직후가 정확히 그 상태이고, 결제 기록
+  // 뒤 [재발송]에서 비로소 채워진다(backend service.go SendContract 주석).
+  template_version: string;
 }
 
 // ── Payment ─────────────────────────────────────────────────────────────
@@ -450,6 +493,56 @@ export interface BodyPhoto {
   date: string;
   storage_path: string;
   blurred: boolean;
+  // [v2.14] 스태프 소프트 삭제 시각(RFC3339). 목록 응답에는 실리지 않는다(서버가 삭제분을
+  // 거른다) — DELETE·restore 응답에서만 본다. 백엔드 omitempty라 살아 있는 사진엔 키가 없다.
+  deleted_at?: string | null;
+}
+
+// [v2.28] 동의가 **유효하지 않은** 회원의 사진 목록을 스태프에게 줄 때의 원소 — GET /v1/body-photos가
+// 잠긴 회원(철회·미동의)에 대해 403 대신 이 모양의 배열을 준다(service.go BodyPhotoMeta, 정확히 6키).
+// **storage_path·blurred가 없다**: 사진 바이트에 닿는 값은 싣지 않고, 삭제 요청을 처리하는 데 필요한
+// 최소(어느 날 어느 포즈 사진이 있는가)만 준다. 사진의 **존재 사실**과 **내용**을 가른 것이다 —
+// 스태프는 그 사진을 찍은 당사자라 존재 사실은 이미 알고 있고, 철회가 막는 것은 내용 열람이다.
+export interface BodyPhotoMeta {
+  id: string;
+  member_id: string;
+  pose: BodyPose;
+  direction: BodyDirection;
+  date: string;
+  deleted_at?: string | null;
+}
+
+// 같은 엔드포인트가 두 모양 중 하나를 준다(한 응답 안에 섞이지 않는다). 판별은 백엔드가 적은 대로
+// **storage_path 유무** — Full은 항상 그 키를 싣고(빈 값이어도 키는 있다), Meta는 키 자체가 없다.
+export type BodyPhotoListItem = BodyPhoto | BodyPhotoMeta;
+export function isFullBodyPhoto(p: BodyPhotoListItem): p is BodyPhoto {
+  return "storage_path" in p && typeof p.storage_path === "string";
+}
+
+// [v2.14] 스태프 삭제의 유예 기간 — 서버 domain.BodyPhotoPurgeAfter(30일)의 거울. 화면 문구
+// ("30일 안에 복원")와 휴지통의 남은 일수가 이 값 하나에서 나온다.
+export const BODY_PHOTO_PURGE_AFTER_DAYS = 30;
+
+// 파기까지 남은 일수(내림, 0 이상). deleted_at이 없거나 못 읽으면 null — "미상"을 0으로 말하지 않는다.
+// Full·Meta 어느 쪽이든 deleted_at 하나만 본다.
+export function bodyPhotoPurgeDaysLeft(
+  p: { deleted_at?: string | null },
+  now: Date = new Date(),
+): number | null {
+  if (!p.deleted_at) return null;
+  const t = new Date(p.deleted_at).getTime();
+  if (Number.isNaN(t)) return null;
+  const left = BODY_PHOTO_PURGE_AFTER_DAYS - (now.getTime() - t) / 86_400_000;
+  return Math.max(0, Math.floor(left));
+}
+
+// [v2.15] POST /v1/body-photos/reconcile 응답 — service_body_photo_reconcile.go BodyPhotoReconcileResult.
+export interface BodyPhotoReconcileResult {
+  storage_objects: number; // 이 회원 폴더의 파일 수
+  known_paths: number; // 메타가 가리키는 경로 수(소프트 삭제 포함)
+  orphans: string[]; // 메타가 없는 파일 경로
+  deleted: number; // 실제로 지운 수(apply 아니면 0)
+  applied: boolean;
 }
 
 export interface Inbody {
@@ -660,15 +753,56 @@ export interface MemberWithPasses extends Member {
   passes: Pass[];
 }
 
-// [가정 2] GET /v1/join/requests — 가입 요청 승인 리스트(설정 화면·P48 ③폴백)를
+// [가정 2] GET /v1/join/requests — 가입 요청 큐(회원 관리 상단·P48 ③폴백)를
 // 보여주려면 대기 중 요청 목록 조회가 필요한데 계약엔 POST(요청·승인)만 있고
 // 목록 조회가 없다. POST /v1/join/request의 대칭 조회로 추정.
+// 가입 요청의 처리 상태 — 서버 store.JoinRequest.Status(pending|approved|rejected)와 1:1.
+export type JoinRequestStatus = "pending" | "approved" | "rejected";
+
 export interface JoinRequest {
   id: string;
+  // 거절되면 서버가 **비운다**(P55) — 승인되지 않은 사람의 이름·번호를 센터가 계속 들고 있을
+  // 근거가 없다. 그래서 rejected 행은 이름이 빈 문자열로 온다(행 자체는 재요청 남용을 세는
+  // 근거라 남는다). 큐는 pending만 그리므로 화면에서 빈 이름을 만날 일은 없다.
   name: string;
   phone: string;
   center_id: string;
-  requested_at: string;
+  // [P55] 서버는 **pending만** 반환하는 것이 계약이다. 그래도 타입이 이 필드를 갖는 이유:
+  //  · 계약을 비추는 것이 이 파일의 일이고(머리주석), 승인·거절이 무엇을 남기는지가 여기 보인다.
+  //  · 필터가 서버에 얹히기 **전**의 배포에서는 승인·거절된 요청까지 그대로 내려온다
+  //    (store.ListJoinRequests에 상태 조건이 없다) — 화면이 큐를 사실대로 그리려면 이 값이 필요하다.
+  status: JoinRequestStatus;
+  // **`requested_at`이 아니라 `created_at`이다**(P55). 서버 `store.JoinRequest`의 태그가
+  // `json:"created_at"`인데 여기가 다른 이름을 적어 두는 바람에 값이 항상 `undefined`였다.
+  // `api.ts`의 `req<T>()`는 키 매핑 없이 `res.json()`을 그대로 돌려주므로 타입이 곧 계약이다.
+  //
+  // 이 오타는 **요청이 2건이 되어야** 드러났다 — `Array.sort`는 원소가 2개 이상일 때만
+  // 비교자를 호출한다. 그리고 `ErrorBoundary`가 `AdminShell` 전체를 감싸므로(App.tsx)
+  // 설정 탭 하나가 아니라 **어드민 앱 통째로** 폴백 화면이 됐다. 큐를 줄이려면 승인해야
+  // 하는데 승인 버튼이 있는 화면을 열 수 없는 데드락이었다(거절·삭제 API도 없다).
+  created_at: string;
+}
+
+/// 큐(회원 관리 상단 가입 요청 카드·대시보드 대기 건수·네비 배지)에 남아야 하는 요청인가.
+///
+/// **"pending인가"가 아니라 "처리된 적 없는가"로 판정한다.** 서버가 pending만 주게 되면 이
+/// 함수는 아무것도 거르지 않는 no-op이고, 필터가 아직 없는 배포에서는 승인·거절된 행을 걷어낸다.
+/// 반대로 `status === "pending"`으로 쓰면 필드가 비어 오는 응답(구버전 서버·부분 배포)에서 큐가
+/// 통째로 빈 목록이 된다 — 기다리는 회원이 있는데 "대기 없음"을 그리는 쪽이 훨씬 나쁜 실패다.
+export function isJoinPending(r: JoinRequest): boolean {
+  return r.status !== "approved" && r.status !== "rejected";
+}
+
+// 재등록/상담 요청(계약 v2.20, P42) — 회원발 요청 큐. member_name은 서버가 응답에서
+// 해석한다(탈퇴 등으로 못 풀면 빈 문자열 — owner 응답에만 남는다).
+export interface ConsultRequest {
+  id: string;
+  member_id: string;
+  kind: "renewal" | "consult";
+  note?: string;
+  status: "pending" | "done";
+  created_at: string;
+  member_name: string;
 }
 
 // [가정 3] GET /v1/hw-checks?hw_id= — Home Work "이번 주 완료율" 표시에 필요.
@@ -697,6 +831,60 @@ export interface CenterPolicy {
   expiring_days: number; // 만료임박 기준일
   max_holds_per_pass: number; // 패스당 홀딩 최대 횟수(-1 = 무제한)
   max_hold_total_days: number; // 패스당 홀딩 총 일수 상한(-1 = 무제한)
+  // 센터 운영시간 — **슬롯 시작 시각**이고 양끝 포함이다(open=9, close=21 → 09시부터 21시
+  // 시작까지 13타임, 마지막 수업이 21:00에 시작). "닫는 시각"이 아니라는 점이 유일하게
+  // 헷갈리는 지점이라 화면 라벨도 "마지막 수업 시작 시간"으로 쓴다. 서버 검증 0 ≤ open < close ≤ 23.
+  //
+  // **optional인 이유**: 계약이 "필드 부재 = 9/21"을 기본값으로 못박았다(구서버 응답 · 정책을
+  // 한 번도 저장하지 않은 센터). 필수로 선언하면 타입은 number인데 런타임은 undefined인 구멍이
+  // 생기고, 화면마다 다른 폴백을 짜 넣게 된다 — facility와 같은 판단이다. 접는 곳은
+  // centerHours() 한 곳뿐이니 화면은 그걸 부른다.
+  open_hour?: number;
+  close_hour?: number;
+}
+
+/// 운영시간 기본값 — 계약이 정한 "필드 부재" 시의 값이자 정책을 아직 못 불러온 동안의 값.
+/// 종전 Schedule.tsx의 하드코딩 상수(09~21)와 같은 숫자다: 이 화면이 지금까지 그려 온 격자를
+/// 정책 도입으로 조용히 바꾸지 않는다.
+export const DEFAULT_OPEN_HOUR = 9;
+export const DEFAULT_CLOSE_HOUR = 21;
+
+/// 운영시간의 단일 해석 지점. 정책 부재(로딩 중·구서버)·필드 부재·역전된 값을 전부 여기서 접는다.
+///
+/// 역전 값(open ≥ close)까지 기본값으로 접는 이유: 서버가 막는 조합이지만, 막지 못한 데이터가
+/// 하나라도 흘러들면 시간 목록이 **빈 배열**이 되어 예약 격자가 통째로 사라진다. 잘못된 설정의
+/// 대가가 "화면이 없어짐"이면 안 된다.
+export function centerHours(p?: CenterPolicy | null): { open: number; close: number } {
+  const open = p?.open_hour;
+  const close = p?.close_hour;
+  const ok =
+    typeof open === "number" &&
+    typeof close === "number" &&
+    Number.isInteger(open) &&
+    Number.isInteger(close) &&
+    open >= 0 &&
+    close <= 23 &&
+    open < close;
+  return ok
+    ? { open: open as number, close: close as number }
+    : { open: DEFAULT_OPEN_HOUR, close: DEFAULT_CLOSE_HOUR };
+}
+
+/// 양끝 포함 시간 목록(open..close). 예약 격자의 행이자 고정 스케줄 시간 셀렉트의 선택지다.
+export function hourRange(open: number, close: number): number[] {
+  return Array.from({ length: close - open + 1 }, (_, i) => open + i);
+}
+
+/// 서버 검증 미러(0 ≤ open < close ≤ 23) — 폼이 저장을 선차단하는 근거. 집행자는 서버다.
+export function hoursValid(open: number, close: number): boolean {
+  return (
+    Number.isInteger(open) && Number.isInteger(close) && open >= 0 && close <= 23 && open < close
+  );
+}
+
+/// "09:00" — 라벨·미리보기가 같은 모양을 쓰게 한 곳에 둔다.
+export function hourLabel(h: number): string {
+  return `${String(h).padStart(2, "0")}:00`;
 }
 
 // [v2.13] 사업자 정보 — 백엔드 domain.Business json 태그와 1:1.
@@ -798,10 +986,162 @@ export const EMPTY_BUSINESS: CenterBusinessView = {
   complete: false,
 };
 
+// [P42] 체육시설업 신고 상태 — centers 문서의 별도 절(facility). GET /v1/center에 실려 오고
+// PUT /v1/center/facility(owner 전용)로 저장한다.
+//
+// 서식 취향이 아니라 **신고 상태 선언**이다(P42 결정 1): unknown이면 계약서 본문이 발행되지
+// 않고(P39 래치와 같은 철학 — 모르는 상태로 문서를 만들지 않는다), reported/exempt가 계약서
+// 템플릿 2종(pt-v1-reported / pt-v1-exempt)을 가른다. business 밖에 두는 이유도 P42 결정 3 —
+// Business에 섞으면 IsComplete 판정이 회귀해 법정 문서 4장이 초안 배너로 되돌아간다.
+export type FacilityReportStatus = "unknown" | "reported" | "exempt";
+
+export interface CenterFacility {
+  report_status: FacilityReportStatus;
+  // 체육시설업 신고번호 — reported일 때 필수(서버 400). 화면이 같은 규칙으로 선차단하되
+  // 서버가 최종 집행자다(Settings.tsx FacilityEditForm).
+  report_no: string;
+  // 보증보험 종류·보장내용 — 빈 값이면 계약서가 "가입하지 않았습니다"로 기재한다
+  // (계약서doc 제20조③ 자체 설계 — P42 결정 4의 슬롯 폴백).
+  insurance: string;
+}
+
+/// facility 부재 응답 폴백 — EMPTY_BUSINESS와 같은 이유(배포 순서가 어긋난 창). P42 백엔드와
+/// 이 화면이 병렬로 나가는 데다 P41 세션 배포와도 엇갈릴 수 있어, facility 없는 응답이 장애가
+/// 아니라 "아직 미확인"으로 보여야 한다 — 기본값 unknown이 그 의미와 정확히 일치한다.
+export const EMPTY_FACILITY: CenterFacility = {
+  report_status: "unknown",
+  report_no: "",
+  insurance: "",
+};
+
+// [P49] 데스크 체크인 QR 토큰 — GET /v1/center/checkin-qr · POST /v1/center/checkin-qr/rotate
+// (둘 다 owner 전용, 같은 모양을 돌려준다).
+//
+// **이 화면이 서버에서 받아오는 유일한 비밀**이다. 종전엔 서버가 배포 설정에 박힌 값과 문자열
+// 비교만 하고 그 값을 돌려주는 경로가 없어, 값을 아는 사람(개발자)이 대표에게 불러주고 대표가
+// 손으로 입력했다 — 실사용자가 혼자서는 끝낼 수 없는 화면이었다.
+// 이제 서버가 만들어 보관하고, 어드민은 받아서 QR로 그리기만 한다.
+//
+// token — QR에 그대로 인코딩되는 원문. **화면에 글자로 띄우지 않는다**(CheckinQr.tsx 머리주석).
+//         아직 발급 전이면 ""(빈 문자열)다. optional이 아니라 빈 문자열인 이유는 계약이 그렇고,
+//         "필드 없음"과 "발급 전"을 화면이 다시 가르지 않게 하기 위해서다.
+// issued_at — RFC3339. 미발급이면 null. 지금 데스크에 붙어 있는 종이가 최신인지 가르는
+//             **유일한 표식**이라 화면과 인쇄물이 같은 값을 쓴다.
+export interface CheckinQrToken {
+  issued: boolean;
+  token: string;
+  issued_at: string | null;
+}
+
+// ── [P55] 센터 신원(상호 · 전화 · 주소) ────────────────────────────────
+// 백엔드 domain.Center의 name·phone·address와 1:1. 저장은 PUT /v1/center의 **center 덩어리**
+// (owner 전용) — policy(머지)·business(통 교체)와 나란한 세 번째 덩어리다.
+//
+// **사업자 정보의 biz_name과 다른 값이다.** 이쪽은 회원·직원이 부르는 상호(간판)이고, 저쪽은
+// 계약서·법정 고지에 인쇄되는 법인/사업자명이다. 실제로 "라이즈 컨디셔닝 센터(강남)"와
+// "주식회사 라이즈"처럼 갈리는 값이라 한 칸으로 합치면 계약서에 간판 이름이 인쇄된다.
+//
+// 입력 경로가 없어서 생긴 결함이 두 개다: (1) 어드민 3곳이 상호를 하드코딩해 서버가 뭘 알든
+// 화면은 같은 문자열만 인쇄했고, (2) 이름 없는 센터는 회원 앱의 센터 찾기 목록에서 걸러진다
+// — 실제로 운영 중인 센터가 회원에게 보이지 않는다(P55의 착수 사유).
+export interface CenterIdentity {
+  name: string; // 상호 — 서버 필수(빈 값 400) · 60자
+  phone: string; // 센터 대표 전화 — 선택 · 20자
+  address: string; // 센터 주소 — 선택 · 120자
+}
+
+/// 서버 domain.Center.Validate 미러 — 길이는 반드시 `[...s].length`(코드 포인트)로 센다
+/// (서버가 `len([]rune(s))`로 센다. 사업자 정보 상한들과 같은 규약).
+export const CENTER_NAME_MAX = 60;
+export const CENTER_PHONE_MAX = 20;
+export const CENTER_ADDRESS_MAX = 120;
+
+/// 미등록 상태의 센터 신원 — EMPTY_BUSINESS·EMPTY_FACILITY와 같은 자리(배포 순서가 어긋난 창).
+export const EMPTY_CENTER_IDENTITY: CenterIdentity = { name: "", phone: "", address: "" };
+
+/// 서버에 상호가 아직 없을 때 화면이 인쇄하는 이름 — **종전 하드코딩 문자열 그대로**다.
+/// 폴백을 지우면 등록 전 센터의 화면 상단이 빈칸이 되고, 상호를 넣을 수 있는 설정 화면으로
+/// 가는 길목(셸 헤더)부터 이름을 잃는다. 등록되는 순간 이 값은 더 이상 쓰이지 않는다.
+export const CENTER_NAME_FALLBACK = "라이즈 컨디셔닝 센터";
+
+/// 응답에서 센터 신원을 꺼내되 **없으면 미등록과 같은 모양으로 접는다**(businessOf와 같은 자리).
+///
+/// 두 자리를 보는 이유: 현재 서버는 상호만 top-level `name`으로 내려주고(api.CenterResponse.Name),
+/// 전화·주소를 포함한 `center` 덩어리는 이번 P55 백엔드와 **병렬**로 붙는다. 덩어리가 오면 그걸
+/// 쓰고, 아직이면 top-level 상호만이라도 살린다 — 그래야 서버가 먼저 뜨든 어드민이 먼저 뜨든
+/// 화면이 크래시하지 않고 "아직 등록 전"으로 보인다.
+export function centerIdentityOf(c?: Center | null): CenterIdentity {
+  if (!c) return EMPTY_CENTER_IDENTITY;
+  if (c.center) {
+    return {
+      name: c.center.name ?? "",
+      phone: c.center.phone ?? "",
+      address: c.center.address ?? "",
+    };
+  }
+  return { ...EMPTY_CENTER_IDENTITY, name: c.name ?? "" };
+}
+
+/// 화면에 인쇄할 센터 이름 — **상호의 단일 해석 지점**이다.
+///
+/// 셸 사이드바·셸 헤더·설정의 센터명 행이 각자 폴백을 들면 같은 센터가 화면마다 다른 이름을
+/// 갖는다(상호를 저장한 직후가 정확히 그 모양이다: 한 곳만 서버 값, 나머지는 옛 하드코딩).
+export function centerDisplayName(c?: Center | null): string {
+  return centerIdentityOf(c).name.trim() || CENTER_NAME_FALLBACK;
+}
+
 export interface Center {
   center_id: string;
+  // [P55] 센터 상호(top-level) — 서버 api.CenterResponse.Name. 미등록이면 빈 문자열이고,
+  // 이 필드 자체가 없는 배포(구서버)도 있어 optional이다. 해석은 centerDisplayName 한 곳에서.
+  name?: string;
+  // [P55] 센터 신원 덩어리 — PUT /v1/center {center{name,phone,address}}의 대칭 조회.
+  // 백엔드와 병렬 작업이라 optional(facility와 같은 근거) — 부재는 centerIdentityOf가 접는다.
+  center?: CenterIdentity;
   policy: CenterPolicy;
   // v2.13 신설. 서버가 항상 채워 보낸다(미등록이면 12칸이 빈 문자열 + complete:false) —
   // optional로 두면 화면마다 다른 폴백을 짜 넣게 되고 "미등록"과 "아직 안 불러옴"이 섞인다.
   business: CenterBusinessView;
+  // [P42] 체육시설업 신고 상태. business와 달리 **optional**인 이유: 이 절은 P42 백엔드와
+  // 병렬 작업이라 구서버 응답에 없을 수 있고, 그때 대가가 화면 크래시면 안 된다 — 부재는
+  // facilityOf(Settings.tsx)가 EMPTY_FACILITY(=미확인)로 접는다.
+  facility?: CenterFacility;
+}
+
+// ── 관리 평면(멀티센터) — superadmin 전용 ────────────────────────────────────
+//
+// `GET /v1/admin/centers` · `POST /v1/admin/centers`(계약 v2.16). 서버 `api.CenterCreate` /
+// `api.CenterCreated`와 1:1이다.
+
+/** 센터 ID 규칙 — 서버 `domain.centerIDPattern`과 **같은 정규식**이다. 화면이 미리 막아 주지
+ *  않으면 400을 받고 나서야 규칙을 알게 된다(P50: 개발자만 아는 것을 사람에게 묻지 않는다). */
+export const CENTER_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,28}[a-z0-9]$/;
+
+export interface AdminCenter {
+  id: string;
+  name: string;
+  phone?: string;
+  address?: string;
+  status: string;
+  created_at: string;
+}
+
+/** 센터 생성 요청 — 센터 신원 + **최초 owner**를 한 번에. owner 없이 만든 센터는 아무도 들어갈
+ *  수 없는 방이라 서버가 role을 owner로 강제한다(api.CreateCenter). */
+export interface CenterCreateBody {
+  id: string;
+  name: string;
+  phone?: string;
+  address?: string;
+  owner: { name: string; email: string };
+}
+
+export interface CenterCreated {
+  center: AdminCenter;
+  owner: Staff;
+  /** 대표 계정의 **최초 비밀번호**(계약 v2.36). 서버가 이번 요청으로 계정을 새로 만들었을 때만
+   *  채워진다 — 비어 있으면 이미 있던 계정을 재사용한 것이고, 그 사람이 정한 비밀번호가 그대로
+   *  살아 있다. 그래서 화면은 두 경우를 **다르게** 그려야 한다(빈 값에 기본 비밀번호를 적으면
+   *  관리자가 틀린 값을 불러 주고 상대는 원인 모른 채 로그인에 실패한다). */
+  initial_password?: string;
 }

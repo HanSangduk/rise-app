@@ -1,6 +1,6 @@
-import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:rise_member/core/theme/app_colors.dart';
 import 'package:rise_member/core/theme/app_radius.dart';
@@ -8,6 +8,8 @@ import 'package:rise_member/core/result/result.dart';
 import 'package:rise_member/core/widgets/rise_snack_bar.dart';
 import 'package:rise_member/features/bodycheck/data/body_check_repository_provider.dart';
 import 'package:rise_member/features/bodycheck/domain/bodycheck_models.dart';
+import 'package:rise_member/features/bodycheck/presentation/widgets/grid_overlay.dart';
+import 'package:rise_member/features/records/presentation/widgets/photo_measure_grid.dart';
 
 /// 체형 사진 전체화면 뷰어 — 타일을 누르면 열린다.
 ///
@@ -41,6 +43,9 @@ Future<void> showBodyPhotoViewer(
   required String poseLabel,
   required String heroTag,
   required VoidCallback? onDeleted,
+  bool showGrid = false,
+  GridDensity gridDensity = GridDensity.coarse,
+  double? refLine,
 }) {
   return Navigator.of(context, rootNavigator: true).push<void>(
     PageRouteBuilder(
@@ -55,6 +60,9 @@ Future<void> showBodyPhotoViewer(
         poseLabel: poseLabel,
         heroTag: heroTag,
         onDeleted: onDeleted,
+        showGrid: showGrid,
+        gridDensity: gridDensity,
+        refLine: refLine,
       ),
     ),
   );
@@ -67,6 +75,9 @@ class _BodyPhotoViewer extends ConsumerStatefulWidget {
     required this.poseLabel,
     required this.heroTag,
     required this.onDeleted,
+    required this.showGrid,
+    required this.gridDensity,
+    required this.refLine,
   });
 
   final BodyPhotoEntry entry;
@@ -74,6 +85,12 @@ class _BodyPhotoViewer extends ConsumerStatefulWidget {
   final String poseLabel;
   final String heroTag;
   final VoidCallback? onDeleted;
+
+  /// 타일에서 맞춰 둔 눈금을 그대로 이어받는다 — 확대해서 볼 때가 정작 정밀하게
+  /// 재는 순간이라, 여기서 눈금이 사라지면 비교 도구가 반쪽이 된다.
+  final bool showGrid;
+  final GridDensity gridDensity;
+  final double? refLine;
 
   @override
   ConsumerState<_BodyPhotoViewer> createState() => _BodyPhotoViewerState();
@@ -125,11 +142,11 @@ class _BodyPhotoViewerState extends ConsumerState<_BodyPhotoViewer> {
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: AppColors.surface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(AppRadius.card),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(AppRadius.card)),
+        title: const Text(
+          '이 사진을 삭제할까요?',
+          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
         ),
-        title: const Text('이 사진을 삭제할까요?',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
         content: Text(
           // **"다시 찍을 수 있어요"라고 쓰지 않는다.** 다시 찍을 수 있는 건 오늘의
           // 몸이지 그날의 몸이 아니다. 회원 삭제는 서버가 즉시 완전 파기하고
@@ -145,81 +162,98 @@ class _BodyPhotoViewerState extends ConsumerState<_BodyPhotoViewer> {
           ),
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('삭제',
-                style: TextStyle(
-                    color: AppColors.danger, fontWeight: FontWeight.w800)),
+            child: const Text(
+              '삭제',
+              style: TextStyle(color: AppColors.danger, fontWeight: FontWeight.w800),
+            ),
           ),
         ],
       ),
     );
     if (ok != true || !mounted) return;
 
+    // 왕복 전에 붙잡아 둔다 — 서버가 지운 뒤 이 State가 이미 내려가 있어도(아래 mounted 분기)
+    // 목록 갱신은 **반드시** 걸어야 한다. 콜백은 타임라인(부모)의 ref를 쓰므로 뷰어가 닫힌
+    // 뒤에도 유효하다. 종전엔 `if (!mounted) return;`이 갱신까지 삼켜, 삭제 중 닫으면 서버는
+    // 지웠는데 타임라인엔 그 사진이 남았다(P73).
+    final onDeleted = widget.onDeleted!;
     setState(() => _deleting = true);
-    final result = await ref.read(bodyCheckRepositoryProvider).deletePhoto(
-          id: widget.entry.id,
-          storagePath: widget.entry.storagePath,
-        );
-    if (!mounted) return;
+    final result = await ref
+        .read(bodyCheckRepositoryProvider)
+        .deletePhoto(id: widget.entry.id, storagePath: widget.entry.storagePath);
 
     switch (result) {
       case Ok():
         // 목록 갱신을 **먼저** 건다 — pop 뒤에는 이 State가 사라져 호출할 자리가 없다.
-        widget.onDeleted!();
+        onDeleted();
+        if (!mounted) return;
         final messenger = ScaffoldMessenger.of(context);
         Navigator.of(context).pop();
         messenger.showSnackBar(riseSnackBar('사진을 삭제했어요'));
       case Err(:final failure):
+        if (!mounted) return;
         setState(() => _deleting = false);
-        ScaffoldMessenger.of(context)
-            .showSnackBar(riseSnackBar(failure.message, kind: RiseSnackKind.danger));
+        showFailureSnackBar(context, failure);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.transparent,
-      body: Stack(
-        children: [
-          // 아래로 쓸어 닫기. 확대 중엔 끈다(위 [_zoomed] 주석).
-          GestureDetector(
-            onVerticalDragEnd: _zoomed
-                ? null
-                : (d) {
-                    if ((d.primaryVelocity ?? 0) > 300) Navigator.of(context).pop();
-                  },
-            onDoubleTapDown: _toggleZoom,
-            onDoubleTap: () {},
-            child: Center(
-              child: Hero(
-                tag: widget.heroTag,
-                child: InteractiveViewer(
-                  transformationController: _zoom,
-                  minScale: 1,
-                  maxScale: 4,
-                  child: Image.memory(
-                    widget.bytes,
-                    fit: BoxFit.contain,
-                    // 타임라인 타일과 달리 여기선 원본 해상도로 그린다 —
-                    // 확대해서 보는 게 이 화면의 존재 이유라 `cacheWidth`를 걸면
-                    // 확대할수록 뭉개진다.
-                    gaplessPlayback: true,
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle.light,
+      // 삭제 왕복 중엔 닫히지 않는다 — 닫기 버튼·쓸어 닫기·시스템 백 셋 다(P73). 삭제 버튼은
+      // 스피너로 잠겼는데 옆의 X는 열려 있어, 헬스장에서 한 손으로 급히 닫는 손짓이 정확히
+      // 그 창에 들어갔다. 촬영 화면(`camera_screen`)·계정 삭제와 같은 규약.
+      child: PopScope(
+        canPop: !_deleting,
+        child: Scaffold(
+          backgroundColor: Colors.transparent,
+          body: Stack(
+            children: [
+              // 아래로 쓸어 닫기. 확대 중·삭제 중엔 끈다(위 [_zoomed] 주석).
+              GestureDetector(
+                onVerticalDragEnd: _zoomed || _deleting
+                    ? null
+                    : (d) {
+                        if ((d.primaryVelocity ?? 0) > 300) Navigator.of(context).pop();
+                      },
+                onDoubleTapDown: _toggleZoom,
+                onDoubleTap: () {},
+                child: Center(
+                  child: Hero(
+                    tag: widget.heroTag,
+                    child: InteractiveViewer(
+                      transformationController: _zoom,
+                      minScale: 1,
+                      maxScale: 4,
+                      // 격자를 **InteractiveViewer 안**에 둔다 — 밖에 두면 확대·이동할 때
+                      // 눈금만 제자리에 남아 사진과 어긋난다(그 순간 눈금은 거짓말이 된다).
+                      child: MeasureGridPhoto(
+                        bytes: widget.bytes,
+                        showGrid: widget.showGrid,
+                        density: widget.gridDensity,
+                        refLine: widget.refLine,
+                        // 타임라인 타일과 달리 여기선 원본 해상도로 그린다 —
+                        // 확대해서 보는 게 이 화면의 존재 이유라 `cacheWidth`를 걸면
+                        // 확대할수록 뭉개진다.
+                      ),
+                    ),
                   ),
                 ),
               ),
-            ),
+              _TopBar(
+                date: _fullDate(widget.entry.date),
+                pose: widget.poseLabel,
+                deleting: _deleting,
+                onClose: _deleting ? null : () => Navigator.of(context).pop(),
+                // 목록을 갱신할 방법이 없으면 삭제 버튼을 띄우지 않는다 — 지웠는데
+                // 화면이 그대로면 삭제가 거짓말이 된다.
+                onDelete: widget.onDeleted == null ? null : _confirmDelete,
+              ),
+              const _ScopeNote(),
+            ],
           ),
-          _TopBar(
-            date: _fullDate(widget.entry.date),
-            pose: widget.poseLabel,
-            deleting: _deleting,
-            onClose: () => Navigator.of(context).pop(),
-            // 목록을 갱신할 방법이 없으면 삭제 버튼을 띄우지 않는다 — 지웠는데
-            // 화면이 그대로면 삭제가 거짓말이 된다.
-            onDelete: widget.onDeleted == null ? null : _confirmDelete,
-          ),
-          const _ScopeNote(),
-        ],
+        ),
       ),
     );
   }
@@ -240,7 +274,9 @@ class _TopBar extends StatelessWidget {
   final String date;
   final String pose;
   final bool deleting;
-  final VoidCallback onClose;
+
+  /// null이면 닫기가 잠긴 상태(삭제 왕복 중) — IconButton이 비활성으로 그려진다.
+  final VoidCallback? onClose;
   final VoidCallback? onDelete;
 
   @override
@@ -272,15 +308,18 @@ class _TopBar extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(date,
-                      style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 14,
-                          fontWeight: FontWeight.w700)),
-                  Text(pose,
-                      style: TextStyle(
-                          color: Colors.white.withValues(alpha: 0.75),
-                          fontSize: 11.5)),
+                  Text(
+                    date,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  Text(
+                    pose,
+                    style: TextStyle(color: Colors.white.withValues(alpha: 0.75), fontSize: 11.5),
+                  ),
                 ],
               ),
             ),
@@ -290,8 +329,7 @@ class _TopBar extends StatelessWidget {
                 child: SizedBox(
                   width: 18,
                   height: 18,
-                  child: CircularProgressIndicator(
-                      strokeWidth: 2, color: Colors.white),
+                  child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
                 ),
               )
             else if (onDelete != null)
@@ -334,9 +372,10 @@ class _ScopeNote extends StatelessWidget {
             '나와 담당 코치·대표만 볼 수 있어요 (동의를 끄면 코치·대표는 볼 수 없어요)',
             textAlign: TextAlign.center,
             style: TextStyle(
-                color: Colors.white.withValues(alpha: 0.75),
-                fontSize: 11,
-                height: 1.4),
+              color: Colors.white.withValues(alpha: 0.75),
+              fontSize: 11,
+              height: 1.4,
+            ),
           ),
         ),
       ),

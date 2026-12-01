@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:clock/clock.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rise_member/core/result/failure.dart';
@@ -40,9 +41,9 @@ void main() {
   group('requestJoin — 승인 대기 영속', () {
     test('성공하면 대기 시각을 상태와 로컬 저장소 양쪽에 남긴다', () async {
       notifier().setPhone('010-1234-5678');
-      final ok = await notifier().requestJoin('김라이즈');
+      final outcome = await notifier().requestJoin('김라이즈');
 
-      expect(ok, isTrue);
+      expect(outcome, JoinRequestOutcome.sent);
       expect(read().joinRequestedAt, isNotNull);
       expect(read().centerConfirmStage, CenterConfirmStage.pendingApproval);
       expect(store.record, isNotNull);
@@ -51,11 +52,22 @@ void main() {
       expect(store.record!.requestedAt, read().joinRequestedAt);
     });
 
+    test('번호를 모르면 로컬 기록을 남기지 않는다 — 서버는 토큰 번호로 접수한다(P64 검증 반영)', () async {
+      // 번호가 비어 있어도 요청은 유효하다(서버가 토큰의 번호로 접수). 다만 ''로 저장한
+      // 기록은 어떤 번호와도 matches하지 않아 복원 때 죽은 줄이 된다.
+      expect(read().phone, isEmpty);
+      final outcome = await notifier().requestJoin('김라이즈');
+
+      expect(outcome, JoinRequestOutcome.sent);
+      expect(read().centerConfirmStage, CenterConfirmStage.pendingApproval, reason: '화면은 대기 카드');
+      expect(store.record, isNull, reason: '빈 번호의 기록은 죽은 줄이다');
+    });
+
     test('실패하면 아무것도 남기지 않는다 (있지도 않은 대기 카드 방지)', () async {
       notifier().setPhone('010-1234-5678');
       repo.requestJoinResult = const Err(NetworkFailure());
 
-      expect(await notifier().requestJoin('김라이즈'), isFalse);
+      expect(await notifier().requestJoin('김라이즈'), JoinRequestOutcome.failed);
       expect(read().joinRequestedAt, isNull);
       expect(store.record, isNull);
       expect(read().error, isA<NetworkFailure>());
@@ -434,6 +446,66 @@ void main() {
       expect(read().busy, isFalse);
     });
 
+    // ── P72 C1: 대기실이 보던 문과 연결이 실제로 만들어지는 문이 달랐다 ──
+    //
+    // `GET /v1/me`는 uid→UserIndex만 본다. 데스크가 그 사이 이 번호를 회원으로 등록하거나
+    // 잘못 적힌 번호를 고쳐도 그 조회는 영원히 "아직"이라 답하고, 대표는 큐에서 승인할 수도
+    // 없다(JoinApprove의 중복 번호 409 — "같은 번호로 등록된 회원이 이미 있어요"). 화면은
+    // "센터가 승인하면 연결돼요"라고 약속한 채 30초마다 같은 답을 받는다. 연결을 만드는
+    // 유일한 호출(POST /v1/join/match)은 코드 인증 직후 1회만 돌았다 = 그 창을 놓치면
+    // **SMS 재인증 말고는 구조적으로 연결 불가**.
+    //
+    // 뮤테이션: `checkConnection`의 notYet 분기에서 `_rematchInLobby()` 호출을 지우고
+    // `ConnectionCheck.notYet`을 그대로 돌려주면 아래 두 건이 죽는다.
+    test('C1 — 아직이라도 데스크가 등록했으면 매칭을 다시 찾아 nowMatched', () async {
+      await waitPending();
+      // 데스크가 지금 막 이 번호를 회원으로 등록했다.
+      repo.match = const JoinMatch(
+        member: MatchedMember(id: 'm9', name: '김라이즈', status: 'active'),
+        needsConfirm: true,
+      );
+
+      expect(await notifier().checkConnection(), ConnectionCheck.nowMatched);
+
+      // 화면이 스스로 `matched`로 넘어간다 — 이름 확인 1탭이 남고, 그 확인이
+      // JoinConfirm으로 좀비 pending까지 파기한다.
+      expect(read().centerConfirmStage, CenterConfirmStage.matched);
+      expect(read().match?.member?.name, '김라이즈');
+      // **홈으로 보내지 않는다** — 남의 계정에 붙지 않게 막는 유일한 장치가 그 1탭이다.
+      expect(container.read(sessionProvider), isNull);
+      expect(read().busy, isFalse);
+    });
+
+    test('C1 — 보조 매칭이 넘어져도 "아직"이라는 성공한 답을 덮지 않는다', () async {
+      await waitPending();
+      repo.matchResult = const Err(NetworkFailure());
+
+      expect(await notifier().checkConnection(), ConnectionCheck.notYet);
+
+      // 방금 GET /v1/me가 성공적으로 답했다 — 빨간 문구를 띄우면 "마지막 확인 12:14"가 거짓이 된다.
+      expect(read().error, isNull);
+      expect(read().lastCheckedAt, isNotNull);
+      expect(read().lastCheckFailedAt, isNull);
+      expect(read().centerConfirmStage, CenterConfirmStage.pendingApproval);
+    });
+
+    test('C1 — 이미 매칭이 살아 있으면 다시 묻지 않는다', () async {
+      notifier().setPhone('010-1234-5678');
+      repo.match = const JoinMatch(
+        member: MatchedMember(id: 'm1', name: '김라이즈', status: 'active'),
+        needsConfirm: true,
+      );
+      // 즉시 인증 경로 — 코드 없이 로그인이 끝나 그 자리에서 매칭까지 마친다.
+      repo.sendResult = const Ok(PhoneVerificationSession(verificationId: ''));
+      await notifier().sendCode();
+      expect(read().centerConfirmStage, CenterConfirmStage.matched);
+      final before = repo.matchJoinCount;
+
+      await notifier().checkConnection();
+
+      expect(repo.matchJoinCount, before, reason: '답이 바뀔 이유가 없는 조회를 30초마다 반복하지 않는다');
+    });
+
     test('아직이면 notYet — 대기 상태도 로컬 기록도 그대로 둔다', () async {
       await waitPending();
 
@@ -445,6 +517,78 @@ void main() {
       expect(read().error, isNull);
     });
 
+    // P63 검증 반영 — 서버가 요청 없음(joinStatus null)이라 답하면 requestJoin이 세운
+    // 'pending'을 지운다. copyWith의 `?? this`로는 못 지우던 자리(clearServerJoinStatus).
+    test('아직인데 서버에 요청이 없으면 serverJoinStatus를 지운다 — 삭제 고지가 unknown으로', () async {
+      await waitPending();
+      expect(read().joinRequestTrace, JoinRequestTrace.pending);
+
+      expect(await notifier().checkConnection(), ConnectionCheck.notYet);
+
+      expect(read().serverJoinStatus, isNull);
+      expect(read().joinRequestTrace, JoinRequestTrace.unknown);
+      // 로컬 대기 기록은 종전대로 — 화면은 대기 카드를 유지한다(재확인 버튼이 거기 있다).
+      expect(read().centerConfirmStage, CenterConfirmStage.pendingApproval);
+    });
+
+    test('applyServerJoinStatus(null)도 지운다 — 복원·재확인이 같은 규약', () async {
+      await waitPending();
+      notifier().applyServerJoinStatus(null);
+      expect(read().serverJoinStatus, isNull);
+      expect(read().joinRequestTrace, JoinRequestTrace.unknown);
+    });
+
+    // P69 C2 — 서버 null은 "없음 ∪ 조회 실패"다. joinRequestedAt을 지우면 화면이 빈 상태로 떨어져
+    // 중복 요청이 나가고, 남기면 `unknown`이라 "다시 요청"이 다시 열린다(막다른 길 없음).
+    test('서버 null 응답은 joinRequestedAt을 유지한다 — 그래서 "다시 요청"이 다시 열린다', () async {
+      await waitPending();
+      final before = read().joinRequestedAt;
+      expect(read().canRetryJoinRequest, isFalse, reason: '서버 확답 pending');
+
+      await notifier().checkConnection();
+
+      expect(read().joinRequestedAt, before);
+      expect(read().canRetryJoinRequest, isTrue);
+    });
+
+    // P69 H1·H2 — 확인 상태 줄의 시각. 성공(notYet/connected)에만 lastCheckedAt, 실패에만 failedAt.
+    test('notYet은 lastCheckedAt만, 실패는 lastCheckFailedAt만 세운다', () async {
+      await waitPending();
+      await withClock(Clock.fixed(DateTime(2026, 9, 8, 12, 14)), () async {
+        await notifier().checkConnection();
+      });
+      expect(read().lastCheckedAt, DateTime(2026, 9, 8, 12, 14));
+      expect(read().lastCheckFailedAt, isNull);
+
+      repo.sessionResult = const Err(NetworkFailure());
+      await withClock(Clock.fixed(DateTime(2026, 9, 8, 12, 20)), () async {
+        await notifier().checkConnection();
+      });
+      expect(read().lastCheckFailedAt, DateTime(2026, 9, 8, 12, 20));
+      expect(read().lastCheckedAt, DateTime(2026, 9, 8, 12, 14), reason: '실패가 성공 시각을 덮지 않는다');
+    });
+
+    test('connected도 lastCheckedAt을 세운다', () async {
+      await waitPending();
+      repo.session = const AppSession(uid: 'u1', role: 'member', centerId: 'c1', memberId: 'm1');
+      await withClock(Clock.fixed(DateTime(2026, 9, 8, 12, 30)), () async {
+        expect(await notifier().checkConnection(), ConnectionCheck.connected);
+      });
+      expect(read().lastCheckedAt, DateTime(2026, 9, 8, 12, 30));
+    });
+
+    // P69 H3 — 계약 v2.34: /v1/me가 요청 센터와 Principal 센터를 함께 준다.
+    test('MemberNotLinkedFailure의 centerId·joinCenterId를 상태에 나른다', () async {
+      await waitPending();
+      repo.sessionResult = const Err(MemberNotLinkedFailure(
+        joinStatus: 'pending',
+        centerId: 'rise',
+        joinCenterId: 'gangnam-2',
+      ));
+      await notifier().checkConnection();
+      expect(read().centerId, 'rise');
+      expect(read().joinCenterId, 'gangnam-2');
+    });
     test('네트워크 실패면 failed — 대기 상태를 뒤집지 않고 사유만 남긴다', () async {
       await waitPending();
       repo.sessionResult = const Err(NetworkFailure());
@@ -488,6 +632,51 @@ void main() {
       await future;
       expect(read().busy, isFalse);
     });
+  });
+
+  // P69 C2 — 409 `join_pending`(계약 v2.34)은 실패가 아니라 pending 확답이다.
+  group('requestJoin — 409 join_pending 승격', () {
+    test('alreadyPending을 돌려주고 serverJoinStatus=pending·joinCenterId·로컬 기록을 세운다', () async {
+      notifier().setPhone('010-1234-5678');
+      repo.requestJoinResult = const Err(JoinPendingFailure(centerId: 'gangnam-2'));
+
+      expect(await notifier().requestJoin('김라이즈', centerId: 'rise'), JoinRequestOutcome.alreadyPending);
+
+      expect(read().joinRequestTrace, JoinRequestTrace.pending);
+      expect(read().centerConfirmStage, CenterConfirmStage.pendingApproval);
+      expect(read().joinCenterId, 'gangnam-2', reason: '서버가 말한 센터가 고른 센터를 이긴다');
+      expect(read().joinRequestedAt, isNull, reason: '요청 시각은 서버 것 — 지어내지 않는다');
+      expect(read().error, isNull, reason: '실패가 아니다');
+      expect(store.record?.centerId, 'gangnam-2');
+      expect(store.record?.phone, '+821012345678');
+    });
+
+    test('409에 center_id가 없으면 고른 센터로 폴백', () async {
+      notifier().setPhone('010-1234-5678');
+      repo.requestJoinResult = const Err(JoinPendingFailure());
+      await notifier().requestJoin('김라이즈', centerId: 'rise');
+      expect(read().joinCenterId, 'rise');
+    });
+
+    test('성공 시 고른 센터가 상태·로컬 기록에 남는다', () async {
+      notifier().setPhone('010-1234-5678');
+      expect(await notifier().requestJoin('김라이즈', centerId: 'gangnam-2'), JoinRequestOutcome.sent);
+      expect(read().joinCenterId, 'gangnam-2');
+      expect(store.record?.centerId, 'gangnam-2');
+    });
+
+    test('restorePendingJoinRequest는 기록의 센터를 폴백으로 세운다', () {
+      notifier().restorePendingJoinRequest(
+        JoinRequestRecord(phone: '+821012345678', requestedAt: DateTime(2026, 9, 8), centerId: 'gangnam-2'),
+      );
+      expect(read().joinCenterId, 'gangnam-2');
+      // 서버가 뒤에 빈 값을 주면(구서버) 폴백이 남고, 값을 주면 덮는다.
+      notifier().applyServerJoinStatus('pending');
+      expect(read().joinCenterId, 'gangnam-2');
+      notifier().applyServerJoinStatus('pending', joinCenterId: 'rise');
+      expect(read().joinCenterId, 'rise');
+    });
+
   });
 
   // 앱 시작 복원이 GET /v1/me에 실패했을 때 — "미연결"로 단정하지 않는 상태.
@@ -678,8 +867,13 @@ class _FakeAuthRepository implements AuthRepository {
       const Ok(null);
 
   @override
-  Future<Result<void>> requestJoin({required String name, required String phone}) async =>
+  Future<Result<void>> requestJoin({required String name, required String phone, String centerId = ''}) async =>
       requestJoinResult;
+
+  /// v2.33 — 센터 목록. 이 스위트들은 선택 UI를 다루지 않으므로 빈 목록(= 고를 것 없음)이다.
+  @override
+  Future<Result<List<CenterDirectory>>> fetchJoinCenters() async =>
+      const Ok(<CenterDirectory>[]);
 
   @override
   Future<Result<AppSession>> loadSession() {

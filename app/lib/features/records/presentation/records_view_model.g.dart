@@ -80,7 +80,7 @@ final class RecordsViewModelProvider
   RecordsViewModel create() => RecordsViewModel();
 }
 
-String _$recordsViewModelHash() => r'd94c8168190784fb52eac138df9aaac62379e798';
+String _$recordsViewModelHash() => r'69b937f0039ff83cf16912f9e8dd93c352b66128';
 
 abstract class _$RecordsViewModel extends $AsyncNotifier<RecordsData> {
   FutureOr<RecordsData> build();

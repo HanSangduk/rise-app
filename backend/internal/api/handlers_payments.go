@@ -11,7 +11,7 @@ import (
 func (h *Handlers) CreatePayment(w http.ResponseWriter, r *http.Request) {
 	p, _ := principalFrom(r.Context())
 	var req PaymentCreateRequest
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeErr(w, r, err)
 		return
 	}
@@ -20,6 +20,7 @@ func (h *Handlers) CreatePayment(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, r, err)
 		return
 	}
+	setAccessSubject(r.Context(), pay.MemberID) // 접속기록 정보주체(v2.30)
 	writeJSON(w, http.StatusOK, pay)
 }
 

@@ -13,6 +13,7 @@ import 'package:rise_member/features/booking/domain/booking_models.dart';
 import 'package:rise_member/features/booking/domain/booking_repository.dart';
 import 'package:rise_member/features/booking/domain/booking_rules.dart';
 import 'package:rise_member/features/home/presentation/home_view_model.dart';
+import 'package:rise_member/features/my/presentation/my_view_model.dart';
 
 part 'booking_view_model.g.dart';
 
@@ -88,7 +89,8 @@ class BookingViewModel extends _$BookingViewModel {
   Future<BookingScreenData> build() async {
     final memberId = ref.watch(sessionProvider)?.memberId;
     if (memberId == null) {
-      throw const AuthFailure('로그인이 필요해요');
+      // 셸이 떠 있는 채 세션이 비었다 — 리스너가 이동 중이라 문구가 아닌 타입만 낸다(P64).
+      throw const SessionGoneFailure();
     }
 
     final date = ref.watch(selectedBookingDateProvider);
@@ -98,14 +100,21 @@ class BookingViewModel extends _$BookingViewModel {
     final serverSlots = _unwrap(await repo.loadSlots(date));
     final bookings = _unwrap(await repo.loadMyBookings(memberId));
 
-    // 빈 시간대 합성(P04 HIGH) — 서버는 예약이 있던 슬롯만 주므로, 운영시간(09~21시)의
+    // 빈 시간대 합성(P04 HIGH) — 서버는 예약이 있던 슬롯만 주므로, 센터 운영시간의
     // 빈 슬롯을 정책 용량(slot_capacity)으로 합성해 병합한다(slot_key 기준, 서버 우선).
     // 이 provider는 조회 실패 시 fallback을 반환하고 절대 throw하지 않는다.
+    //
+    // 운영시간도 **정책 실값**이다(policy.open_hour/close_hour) — 예전엔 규칙 파일에
+    // 9·21이 상수로 박혀 있어, 06시에 열거나 23시에 닫는 센터의 회원은 실제 영업
+    // 중인 시간대를 앱에서 볼 수조차 없었다. 구버전 서버(필드 부재)는 정책 provider가
+    // 9·21로 해석하므로 이 줄의 동작은 종전과 한 칸도 다르지 않다.
     final policy = await ref.watch(centerPolicyProvider.future);
     final slots = BookingRules.mergeWithOpenHours(
       date: date,
       serverSlots: serverSlots,
       capacity: policy.slotCapacity,
+      openHour: policy.openHour,
+      closeHour: policy.closeHour,
     );
 
     return BookingScreenData(
@@ -158,13 +167,15 @@ class BookingViewModel extends _$BookingViewModel {
 
   Future<Result<void>> book({required String slotKey, required String passId}) async {
     final memberId = ref.read(sessionProvider)?.memberId;
-    if (memberId == null) return const Err(AuthFailure('로그인이 필요해요'));
+    if (memberId == null) return const Err(SessionGoneFailure());
 
     final repo = ref.read(bookingRepositoryProvider);
     final result = await repo.book(slotKey: slotKey, memberId: memberId, passId: passId);
     if (result case Ok()) {
       // 홈의 "다음 예약" 카드도 같은 데이터를 보므로 함께 갱신(크로스탭 stale 방지).
       ref.invalidate(homeViewModelProvider);
+      // 마이 탭의 회원권 카드(예약 가능 판정에 쓰는 열린 예약 수)도 같은 사실을 본다(P73).
+      ref.invalidate(myViewModelProvider);
       refresh();
     }
     return result;
@@ -176,6 +187,10 @@ class BookingViewModel extends _$BookingViewModel {
     if (result case Ok()) {
       // 취소 직후 홈 "다음 예약" 카드가 낡은 예약을 계속 보여주지 않게 동반 갱신.
       ref.invalidate(homeViewModelProvider);
+      // 컷오프 뒤 취소는 원장에 -1(또는 유예)을 남기고, 취소 확인 다이얼로그가 "차감 여부는
+      // 마이 탭 이용내역에서 확인할 수 있어요"라고 **약속**한다. 마이 탭을 새로고침하지 않으면
+      // 그 약속을 따라간 회원이 차감 전 잔여·이용내역을 본다(P73).
+      ref.invalidate(myViewModelProvider);
       refresh();
     }
     return result;

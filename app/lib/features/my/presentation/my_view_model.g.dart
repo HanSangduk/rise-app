@@ -74,7 +74,7 @@ final class MyViewModelProvider
   MyViewModel create() => MyViewModel();
 }
 
-String _$myViewModelHash() => r'edaa3c932d81be7b6461543e9393d477dbc4bc6c';
+String _$myViewModelHash() => r'b99a5f32f8a5c831fd7ad9fd0a4cec922129d8a5';
 
 abstract class _$MyViewModel extends $AsyncNotifier<MySummary> {
   FutureOr<MySummary> build();

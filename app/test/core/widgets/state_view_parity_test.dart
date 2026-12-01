@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rise_member/core/icons/rise_icon.dart';
 import 'package:rise_member/core/theme/app_colors.dart';
@@ -19,8 +20,11 @@ import 'package:rise_member/core/widgets/rise_snack_bar.dart';
 ///    실패가 시각적으로 완전히 같았다.
 void main() {
   Future<void> pump(WidgetTester tester, Widget child) async {
+    // RiseErrorView가 serverRecoveryProvider를 읽으므로 ProviderScope가 필요하다.
     await tester.pumpWidget(
-      MaterialApp(theme: buildAppTheme(), home: Scaffold(body: child)),
+      ProviderScope(
+        child: MaterialApp(theme: buildAppTheme(), home: Scaffold(body: child)),
+      ),
     );
   }
 
