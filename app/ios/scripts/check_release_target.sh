@@ -78,6 +78,26 @@ case "$target" in
   *) fail "FLUTTER_TARGET=$target — 릴리스 진입점은 lib/main.dart 여야 한다(Generated.xcconfig가 캡처 설정으로 오염됨)" ;;
 esac
 
+# 버전 신선도(P79) — FLUTTER_BUILD_NAME/NUMBER는 마지막 flutter 명령이 pubspec에서 Generated.xcconfig에 쓴 값이다.
+# pubspec을 올린 뒤 Xcode에서 바로 Archive하면 flutter가 xcconfig를 다시 쓰지 않아 **옛 번호로** 나간다. 2026-10-18:
+# pubspec 1.0.2+10인데 Xcode는 1.0.1(9)을 보여 줬고, General 탭에서 손으로 고친 리터럴을 위 가드가 막았다 —
+# 리터럴만 지우고 다시 Archive하면 이번엔 조용히 1.0.1(9)로 나갈 자리였다. `flutter build ipa`(build-release.sh ios)는
+# xcconfig를 pubspec으로 다시 쓰므로 여기서 항상 같다. --build-name/--build-number로 덮는 경로는 이 저장소에 없다(P73).
+# flutter_tools는 iOS용으로 숫자·점만 남기고(빈 마디 제거) 이름은 3마디로 채워 쓴다(build_info.dart
+# validatedBuildNameForPlatform · validatedBuildNumberForPlatform) — 같은 규칙으로 맞대야 정상 빌드(1.0.2-beta.1 → 1.0.2.1)를
+# 막지 않는다. pub이 받는 version은 semver라 이름은 늘 3마디 이상이다(형식이 틀리면 flutter는 1.0.0/1을 쓰고 여기서 막힌다).
+ios_ver() { printf '%s' "$1" | tr -cd '0-9.' | tr -s '.' | sed 's/^\.//; s/\.$//'; }
+pubspec="${SRCROOT:+$SRCROOT/../pubspec.yaml}"
+if [ -n "$pubspec" ] && [ -f "$pubspec" ] && [ -n "${FLUTTER_BUILD_NAME:-}" ]; then
+  # 주석은 먼저 걷는다 — 숫자가 든 주석(`# 2026-10-18`)이 아래 정규화에서 번호에 섞인다. 따옴표·CR은 정규화가 걷는다.
+  ver=$(sed -n 's/^version:[[:space:]]*//p' "$pubspec" | head -1 | sed 's/[[:space:]]*#.*$//')
+  want_name=$(ios_ver "${ver%%+*}")
+  case "$ver" in *+*) want_num=$(ios_ver "${ver#*+}") ;; *) want_num="" ;; esac
+  if [ -n "$want_name" ] && { [ "$FLUTTER_BUILD_NAME" != "$want_name" ] || { [ -n "$want_num" ] && [ "${FLUTTER_BUILD_NUMBER:-}" != "$want_num" ]; }; }; then
+    fail "Generated.xcconfig 버전 ${FLUTTER_BUILD_NAME}(${FLUTTER_BUILD_NUMBER:-}) ≠ pubspec.yaml version: $ver — pubspec을 바꾼 뒤 flutter가 xcconfig를 다시 쓰지 않았다(Xcode에서 바로 Archive). 이대로면 옛 번호로 나간다"
+  fi
+fi
+
 # DART_DEFINES는 "base64,base64,…" — 항목마다 풀어서 본다.
 if [ -n "${DART_DEFINES:-}" ]; then
   # `|| [ -n "$item" ]`: 마지막 항목은 개행이 없어 read가 거짓을 돌려준다 — 없으면 마지막 define을 건너뛴다.

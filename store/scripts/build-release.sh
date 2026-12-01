@@ -22,6 +22,19 @@ if [ -n "${API_BASE_URL:-}" ]; then
   echo "API_BASE_URL 재정의: $API_BASE_URL"
 fi
 
+# 안드로이드 registrant가 **이번 빌드 도중** dev_dependency 플러그인(integration_test 등)을 넣은 채 다시 써졌나 —
+# 릴리스 빌드 실패 판별(P79). 개발 중엔 registrant가 원래 개발용이라(flutter test/run이 쓴다) 내용만 보면 verify 전
+# 단계(pub 해석·인자 검증)에서 난 다른 실패도 경합으로 오진한다 — 빌드 전 시각($1, touch -r 사본)보다 새것이어야 한다.
+REG=android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
+dev_registrant_written_since() {
+  local name
+  [[ -f "$REG" && -f .flutter-plugins-dependencies && "$REG" -nt "$1" ]] || return 1
+  for name in $(grep -oE '\{"name":"[^"]+"[^{}]*"dev_dependency":true' .flutter-plugins-dependencies | sed -E 's/^\{"name":"([^"]+)".*/\1/' | sort -u); do
+    grep -qF "plugin $name," "$REG" && return 0
+  done
+  return 1
+}
+
 case "${1:-}" in
   android)
     if [[ ! -f android/key.properties ]]; then
@@ -29,7 +42,20 @@ case "${1:-}" in
       echo "  먼저: bash store/scripts/make-keystore.sh"
       exit 1
     fi
-    flutter build appbundle --release "${DEFINES[@]}"
+    # 릴리스 빌드는 시작할 때 GeneratedPluginRegistrant.java를 **릴리스용**(개발 전용 플러그인 integration_test 제외)으로
+    # 쓰고, 잠시 뒤 Gradle이 그 파일을 컴파일한다. 그 사이 다른 곳에서 `flutter pub get`(VSCode는 pubspec.yaml 저장 때
+    # 자동 실행) · `flutter test/analyze/run`(다른 터미널·세션 포함)이 돌면 파일이 **개발용**으로 다시 써지는데, 릴리스엔
+    # integration_test 모듈이 빠져 "package dev.flutter.plugins.integration_test does not exist"로 깨진다(2026-10-18
+    # 1.0.2+10 실측 · 빌드 2초 뒤 pub get으로 재현, P79). 그 모양의 실패면 이유를 알리고 한 번만 다시 빌드한다 — 새 빌드가
+    # 릴리스용으로 다시 쓴다. 개발용 registrant로는 릴리스가 컴파일되지 않으므로 잘못된 AAB가 조용히 나올 길은 없다.
+    STAMP=$(mktemp); trap 'rm -f "$STAMP"' EXIT
+    if [[ -f "$REG" ]]; then touch -r "$REG" "$STAMP"; else touch -t 200001010000 "$STAMP"; fi
+    if ! flutter build appbundle --release "${DEFINES[@]}"; then
+      if ! dev_registrant_written_since "$STAMP"; then exit 1; fi
+      echo "⚠ 빌드 도중 다른 곳(VSCode 자동 pub get · flutter test/analyze/run)이 GeneratedPluginRegistrant를 개발용으로 다시 썼다 — 한 번 다시 빌드한다(P79)."
+      echo "  pubspec.yaml을 고친 직후라면 VSCode의 자동 pub get이 끝난 뒤 빌드하면 겹치지 않는다."
+      flutter build appbundle --release "${DEFINES[@]}"
+    fi
     echo "AAB: build/app/outputs/bundle/release/app-release.aab"
     ;;
   ios)

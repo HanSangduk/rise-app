@@ -95,10 +95,18 @@ bash store/scripts/build-release.sh ios       # → build/ios/ipa/*.ipa + 아카
 > 스크린샷 캡처(`capture.sh`)가 남긴 `FLUTTER_TARGET=integration_test/…` + `API_BASE_URL=http://localhost:8081`로
 > 컴파일돼 **통합테스트가 앱으로 올라갔고** 1.0 (3)이 2.1(a)로 리젝됐다. 방어선 3겹:
 > ① `build-release.sh ios`가 `flutter build ipa`로 xcconfig를 다시 쓴다 ② Xcode 빌드 페이즈 가드
-> `app/ios/scripts/check_release_target.sh`가 Release/Profile에서 테스트 진입점·localhost를 거부한다
+> `app/ios/scripts/check_release_target.sh`가 Release에서 테스트 진입점·localhost를 거부한다(P79부터: xcconfig 버전이 pubspec과 다르면도)
 > ③ `store/scripts/verify-ios-archive.sh`가 산출물에서 프로덕션 주소·로컬 주소·`integration_test` 잔재·심사 번호를 검사한다
 > (P75부터: reCAPTCHA 복귀 스킴이 번들 GoogleService-Info.plist 앱 ID와 맞는지 · `FlutterDeepLinkingEnabled=false`인지도).
 > 부득이 Organizer로 만들었다면 업로드 전에 `bash store/scripts/verify-ios-archive.sh ~/Library/Developer/Xcode/Archives/<날짜>/<이름>.xcarchive`.
+>
+> **버전은 `app/pubspec.yaml`의 `version:` 한 줄만 고친다.** Xcode General 탭에서 고치면 pbxproj에 리터럴이 박혀
+> 가드가 막는다(P73). pubspec을 올렸는데 Xcode가 옛 번호를 보여 주는 건 Generated.xcconfig가 낡아서다 —
+> `build-release.sh ios`가 다시 쓴다(2026-10-18 1.0.2+10에서 1.0.1(9)이 보였다, P79).
+>
+> Android: 빌드 도중 다른 곳(VSCode가 pubspec 저장 때 돌리는 자동 pub get · `flutter test/run`)이
+> GeneratedPluginRegistrant를 개발용으로 다시 쓰면 `package dev.flutter.plugins.integration_test does not exist`로
+> 깨진다 — 스크립트가 알아보고 한 번 다시 빌드한다(P79).
 릴리스 기본값이 이미 프로덕션 API이고(`api_config.dart`), 디버그만 로컬을 봅니다 —
 스크립트는 `DEV_SESSION=false`만 강제합니다. 스테이징으로 돌리려면
 `API_BASE_URL=https://... bash store/scripts/build-release.sh android`.
