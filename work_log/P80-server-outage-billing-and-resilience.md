@@ -45,7 +45,7 @@ completed: 2026-12-02
 - 앱: 재시도 인터셉터(GET/HEAD/PUT/DELETE 항상, POST는 키 있을 때만, 0.5s→4s 지터·Retry-After 5s 상한·4회·총 20s) · 자동 멱등 키 + 지문 기억(일시 실패 뒤 10분 재사용) · `ServiceUnavailableFailure`(프로바이더 재시도 안 함 — 증폭 방지) · `serverRecoveryProvider`(장애 중에만 /health 탐침 3·6·12·24·30s, resume 즉시) · `RiseErrorView`가 복구 epoch에 자동 재시도 + "연결되면 자동으로 다시 불러와요" · 로그인 상태 토큰 실패는 요청 보류(서버 401 → 강제 로그아웃 방지).
 - 어드민: Hosting HTML 502/503/504를 transport(재시도 금지)가 아니라 `upstreamDown`(일시)으로 재분류 — **11/21에 자동 재시도·복구가 전부 꺼졌던 원인** · 변경 요청 멱등 키 + 지문 기억 · 변경 재시도는 "서버가 안 받았거나 중복을 막는 게 확실할 때만"(오프라인 status 0은 재시도 안 함) · 복구 감지 + 실패 조회만 재실행 + 연결 배너.
 - 배포 순서 가드: `deploy-hosting.sh` 1-b — 백엔드 CORS 프리플라이트에 Idempotency-Key가 없으면 어드민 배포 중단(구서버 + 신어드민 = 응답 잃은 결제 이중 기록).
-- 감시: `.github/workflows/uptime.yml`(GCP 밖, 30분, 두 경로, 3회 재확인, 실패 시 GitHub 메일/모바일) · `setup-billing-alert.sh`(로그 "billing is disabled" → 원인 그대로 알림, 추가 메일 채널) · `setup-monitoring.sh` 런북 0번 = 결제 확인.
+- 감시: `.github/workflows/uptime.yml`(GCP 밖, cron 30분 — **정정(P81): 실제 실행은 하루 2.25회·최대 간격 26.8시간, GitHub가 예약 실행을 버린다**, 두 경로, 3회 재확인, 실패 시 GitHub 메일/모바일) · `setup-billing-alert.sh`(로그 "billing is disabled" → 원인 그대로 알림, 추가 메일 채널) · `setup-monitoring.sh` 런북 0번 = 결제 확인.
 
 ### 대표 검토에서 직접 고친 것(에이전트 산출물 위)
 - **평문 초기 비밀번호 저장 회귀**: POST /staff·/admin/centers 응답의 `initial_password`가 idempotency_keys에 24h(TTL 미설정 시 영구) 남을 뻔 → 두 라우트 저장 제외 + 비밀번호 필드 파일 집합을 잠그는 시험.

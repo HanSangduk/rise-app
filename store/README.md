@@ -28,21 +28,21 @@ store/
 | 권한 문구(카메라·사진·동작) 한국어 · 불필요 권한 제거 | ✅ (모범적 — RECORD_AUDIO 제거, allowBackup=false) |
 | 개인정보처리방침·계정삭제 공개 URL | ✅ https://rize-218c1.web.app/legal/privacy.html · …/account-deletion.html |
 | **지원 URL(Guideline 1.5)** | ✅ https://rize-218c1.web.app/legal/support.html (P60 — 이메일 문의 정적 · 센터 연락처는 사업자 정보 등록 후 표시) |
-| **사업자 정보 12항목 + 시행일 등록** | ❌ **미등록** — 법정 문서 5장이 "(미정)"·"초안" 배너를 라이브로 띄운다(5.1.1 리젝 위험). 어드민 > 설정 > 사업자 정보 |
+| **사업자 정보 12항목 + 시행일 등록** | ✅ 등록(시행일 2026-11-01, `/api/v1/public/business` complete) — 단 서버가 죽으면 법정 문서가 다시 "초안"으로 보였다 → P81에서 배포 때 스냅샷을 굽게 함(`deploy-hosting.sh` 2-b) |
 | 계정 삭제(5.1.1(v)) 앱 내 구현 | ✅ 마이 > 회원탈퇴 |
 | 광고·분석·추적 SDK | ✅ 없음(ATT 불필요, "추적 없음" 답변) |
 | targetSdk 36 / minSdk 24 / **iOS 15.5**(ML Kit pod 요구로 상향, P46) | ✅ |
 | 스크린샷 7종 × 2플랫폼(실행 캡처 + ASO 캡션 프레임) | ✅ |
 | 메타데이터·설문(ASO 2팀 교차검증 반영) | ✅ |
-| **Android 릴리스 서명** | ❌ **유일한 차단 항목** — 아래 1번 |
+| **Android 릴리스 서명** | ✅ 업로드 키 서명(CN=Rize) · Play 앱 서명 키 SHA Firebase 등록(P46, 현재 SHA 8건) |
 
 ## 제출 순서
 
 ### 0. 남은 사용자 액션 (이것만 하면 제출 가능)
-1. **[CRITICAL] Android 업로드 키 생성** — `bash store/scripts/make-keystore.sh`
+1. **[완료] Android 업로드 키 생성** — `bash store/scripts/make-keystore.sh`
    (gradle 배선은 완료 — key.properties가 생기면 자동으로 릴리스 키 서명.
    ⚠ keystore+비밀번호는 분실 시 복구 불가, 반드시 백업)
-2. **[HIGH] 버전 올리기** — `app/pubspec.yaml` `version: 0.1.0+1` → `1.0.0+1`
+2. **[완료] 버전 올리기** — 현재 `version: 1.0.3+11`(2026-12, 비공개 테스트 2차)
 3. **[완료] 심사용 계정 셋업** — 2026-08-30 실제 등록·검증 완료
    - Firebase Auth 테스트 번호 `+82 10-0000-0000 / 000000` 등록(기존 테스트 번호 2개 보존)
    - 프로덕션에 심사 회원 등록: 이름 "심사용 계정", 담당 정혜린 코치, PT 20회(잔여 14),
@@ -116,7 +116,8 @@ bash store/scripts/build-release.sh ios       # → build/ios/ipa/*.ipa + 아카
 2. 스토어 등록정보: `metadata/play.md` 복붙 + `graphics/` 2종 + `screenshots/android/final/`
 3. 데이터 보안: `privacy/play-data-safety.md` 그대로
 4. 콘텐츠 등급·앱 액세스(테스트 계정): play.md 하단 가이드
-5. AAB 업로드 → 비공개 테스트(내부 테스트 권장) → 프로덕션
+5. AAB 업로드 → **비공개(closed) 테스트 12명 이상 · 14일 연속**(2023-11-13 이후 만든 개인 계정 요건 — 내부 테스트는 산정 안 됨)
+   → **프로덕션 액세스 신청**(답변 초안: `metadata/play.md` 끝, 참여 실측·주의: work_log/P81) → 승인 뒤 프로덕션 출시
 
 ### 3. App Store Connect (appstoreconnect.apple.com)
 0. **먼저 App ID를 등록한다** — developer.apple.com > Certificates, Identifiers & Profiles >
