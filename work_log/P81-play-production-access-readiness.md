@@ -99,6 +99,19 @@ completed: 2026-12-19
 - [x] 반박 라운드 1(CRITICAL 0·HIGH 0·MEDIUM 3) → 2차 수정 → 실크롬 25/25 · node 55 · 변이 20/21(+죽은 코드 제거)
 - [x] 람 질문: 심사용 계정·센터 노출 확인(구글 12/2 실제 세션)
 - [x] 보고
+- [x] 커밋·PR·머지·배포(람 "진행부탁해")
+
+### 커밋·배포 기록 (2026-12-18 UTC)
+| 단계 | 결과 | 확인 |
+|---|---|---|
+| 브랜치 | `fix/p81-play-readiness-legal-snapshot`(origin/main 5b0ee76에서 — 종전 브랜치는 PR #2로 머지 완료, 트리 동일 확인) | git |
+| 커밋 | 8aad7f3 fix(법정 문서 스냅샷 10파일) · b3d7cfe docs(스토어 문서·감시 정정·work_log 7파일) · docs/temp/ 제외(남의 P73~P78 로그·⚠️3건 전부 그 안) | 커밋 감사 ❌0 🚫0 · 모드 변경 없음 · 커밋 스냅샷에서 node 55 통과 |
+| 푸시·PR | PR #3 · CLEAN · CI 체크 없음 · head = 검증한 b3d7cfe | gh pr view |
+| 머지 | **7b056eb**(merge commit, `--match-head-commit`) 15:47:56Z | gh |
+| Hosting | 업로드 5파일(법정 문서 5장) · 어드민 번들 `index-Xhxy3RIz.js` 불변 · 굽기 «5장에 구움 (기준일 2026-12-19, 시행일 2026-11-01)» · 릴리스 config·공개 API 200·인증 401 | deploy-hosting.sh |
+| 라이브 확인 | 5장 모두 스냅샷 baked_at=2026-12-19 · 실크롬(서버 정상): 배너 없음·미정 0·사본 안내 없음·상호 표시 · 배포된 HTML로 서버 다운 재현: 배너 없음·미정 0·«2026-12-19 기준» 안내 | curl · 실크롬 |
+- 정정: 라이브 첫 확인에서 «서버 정상인데 사본 안내가 뜬다»로 읽었으나 **즉석 판정식이 스크립트 본문의 `p.id = "biz-stale"` 글자를 잡은 착시**였다(저장소 자 `legal_render_check.py`는 `id="biz-stale"` 속성으로 봐서 해당 없음). 속성 기준 재확인 → 안내 없음.
+- 푸시·PR·머지는 HanSangduk 토큰 명령 1회 한정. 새 브랜치가 처음엔 origin/main을 추적해 `push -u origin <브랜치>`로 원격 브랜치를 명시했다.
 
 ## 변경 파일
 - admin/public/legal/{privacy,account-deletion,terms,sensitive-consent,index}.html — 스냅샷 표지 + 사업자 정보 스크립트(5장 동일)
@@ -150,7 +163,7 @@ completed: 2026-12-19
   «테스트 기간 중 참여 부족»에 그대로 걸릴 수 있다. 반려되면 다시 테스트 기간을 거쳐야 한다(공식 문서엔 기간 명시 없음, 커뮤니티 경험담은 14일).
   권장 순서: ① rise-2 대기 요청 처리 ② 테스터를 rise 회원으로 등록(또는 가입 요청 즉시 승인)해 앱 기능에 닿게 ③ 테스터에게 «예약·홈워크 체크·기록 확인» 같은
   할 일과 피드백 경로 공지 ④ 받은 피드백과 고친 것을 play.md 초안 빈칸에 사실로 채움 ⑤ 신청. 바로 신청한다면 초안대로 «일부만 사용»을 정직하게 쓴다.
-- **람 몫(배포)** — 이번 법정 문서 수리는 Hosting 배포 전까지 라이브에 없다(저장소 루트에서):
+- ~~람 몫(배포)~~ **완료(위 기록)** — 다음에 다시 배포할 때(저장소 루트에서):
   `bash -c 'firebase() { command firebase --account rizejoy91@gmail.com "$@"; }; gcloud() { command /opt/homebrew/bin/gcloud --account=rizejoy91@gmail.com "$@"; }; export -f firebase gcloud; ./deploy-hosting.sh'`
   배포 뒤 확인: 출력에 «✓ 사업자 정보 스냅샷: 5장에 구움 (기준일 …)» · `curl -s https://rize-218c1.web.app/legal/account-deletion.html | grep -c '"baked_at"'` → 1.
   백엔드 변경 없음(서버 배포 불필요) · 앱 변경 없음(새 빌드 불필요).
