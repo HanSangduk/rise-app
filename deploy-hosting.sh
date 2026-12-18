@@ -89,6 +89,15 @@ elif [ ! -f admin/dist/index.html ]; then
   exit 1
 fi
 
+# ── 2-b) 법정 문서에 사업자 정보 스냅샷 굽기 (P81) ─────────────────────────────
+# 법정 문서는 상호·보호책임자·시행일을 /api/v1/public/business에서 받아 채운다. 서버가 죽으면
+# «시행 전 초안 — 효력 없음»으로 보였고, 11/28~12/01 다운 중 구글 플레이 크롤러가 실제로 그 화면을 읽었다.
+# 배포 순간의 같은 응답을 페이지에 구워 두면 서버가 죽어도 마지막 정상 내용이 «그 날짜 기준»으로 보인다
+# (살아 있으면 라이브가 이긴다). 미완이면 사본을 비우고, API가 죽어 있으면 라이브 사이트의 직전 사본을 잇는다 —
+# 결과 상태는 스크립트가 한 줄로 말한다(baked/cleared/carried/kept/none). 배포를 막지는 않는다.
+node admin/scripts/bake-biz-snapshot.mjs admin/dist/legal "$API_ORIGIN/api/v1/public/business" "$SITE_URL/legal/privacy.html" \
+  || echo "🚨 사업자 정보 스냅샷 단계가 실행되지 못했다(node 오류) — dist의 법정 문서는 빌드 상태 그대로(새 빌드면 사본 없음) 배포된다"
+
 # ── 3) 배포 ──────────────────────────────────────────────────────────────────
 firebase deploy --only hosting --project "$PROJECT"
 
