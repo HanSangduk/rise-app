@@ -113,6 +113,7 @@ footer.doc p{margin:0 0 8px}
 </footer>
 
 </div>
+<script type="application/json" id="biz-snapshot">null</script>
 <script>
 /* 사업자 정보 채우기 — GET /api/v1/public/business (계약 v2.13, 무인증 · 동일 오리진).
  *
@@ -131,43 +132,94 @@ footer.doc p{margin:0 0 8px}
  * 초안 배너는 **채울 게 하나도 남지 않았을 때만** 사라진다: 서버가 계산한 complete + 시행일
  * 존재 + 화면에 남은 미기재 0개. 셋 다여야 한다 — 배너를 무조건 지우면 반쪽짜리 문서가
  * "시행 중"인 척하게 되고, 그건 고지 누락이다.
+ *
+ * 배포 스냅샷(P81): 서버가 죽어 있으면 이 페이지는 초안 배너와 미기재 자리표시자만 보였다. 2026-11-28~12-01
+ * 다운 중 구글 플레이 크롤러(UA PlayStore-Google)가 계정 삭제 페이지를 JS까지 실행해 읽었고 그때
+ * /api/v1/public/business가 500이었다 — 스토어 정책 점검이 미완성 문서를 본 것이다. 그래서 배포 때 같은
+ * API 응답을 바로 위 #biz-snapshot에 굽고(deploy-hosting.sh → admin/scripts/bake-biz-snapshot.mjs) 이
+ * 스크립트가 그것을 먼저 그린 뒤 라이브 응답으로 다시 그린다. 라이브를 못 받아 사본이 남으면 굽은 날짜
+ * (baked_at)를 «… 기준 정보» 한 줄로 밝힌다 — 그 뒤 바뀐 정보가 있을 수 있어서다. 저장소의 원본은
+ * null이다(굽기 전 = 종전 동작). 실브라우저 확인: python3 -I admin/tests/legal_render_check.py <폴더> --matrix
  */
 (function () {
   var slots = document.querySelectorAll("[data-biz]");
   if (!slots.length) return;
 
-  var ctl = typeof AbortController === "function" ? new AbortController() : null;
-  var timer = setTimeout(function () { if (ctl) ctl.abort(); }, 6000);
+  /* 폴백 문구를 기억해 둔다 — 스냅샷이 채운 자리를 라이브가 «비었다»고 하면 되돌려야 한다. */
+  var fallback = [];
+  for (var i = 0; i < slots.length; i++) fallback.push(slots[i].textContent);
+
+  /* 배너는 숨기지 않고 **빼낸다**(종전과 같다) — display:none이면 textContent로 읽는 도구에 배너 문장이
+   * 그대로 남는다. 다시 넣을 자리는 주석 노드 하나로 표시해 둔다(사본 안내도 이 자리에 붙는다). */
+  var notice = document.getElementById("draft-notice");
+  var anchor = null;
+  if (notice && notice.parentNode) {
+    anchor = document.createComment("draft-notice");
+    notice.parentNode.insertBefore(anchor, notice);
+  }
+  function setDraft(show) {
+    if (!notice || !anchor) return;
+    if (show && !notice.parentNode) anchor.parentNode.insertBefore(notice, anchor.nextSibling);
+    if (!show && notice.parentNode) notice.parentNode.removeChild(notice);
+  }
+
+  /* render — 응답(스냅샷이든 라이브든) 하나로 화면 전체를 다시 정한다. 부분 덮어쓰기가 아니라서
+   * 스냅샷 뒤에 온 라이브가 «미완»이면 빈 자리는 자리표시자로, 배너는 다시 보이게 된다.
+   * complete가 boolean이 아닌 응답({}·[]·계약 밖 형태)은 «불러오지 못함»으로 보고 그리지 않는다 —
+   * 계약은 «등록 전»을 200 + complete:false로 따로 말한다. 그렸으면 true. */
+  function render(data) {
+    if (!data || typeof data !== "object" || typeof data.complete !== "boolean") return false;
+    var unfilled = 0;
+    for (var i = 0; i < slots.length; i++) {
+      var el = slots[i];
+      var v = data[el.getAttribute("data-biz")];
+      if (typeof v === "string" && v.trim() !== "") {
+        el.textContent = v.trim();
+        el.classList.remove("ph"); /* 채워진 자리는 일반 본문으로 — 경고 칩을 벗긴다 */
+      } else {
+        el.textContent = fallback[i];
+        el.classList.add("ph");
+        unfilled++;
+      }
+    }
+    var effective = typeof data.effective_date === "string" ? data.effective_date.trim() : "";
+    setDraft(!(data.complete === true && effective !== "" && unfilled === 0));
+    return true;
+  }
 
   /* **이 문서가 어느 센터의 고지인지는 URL이 정한다**(계약 v2.33). 여러 센터가 이 앱을 쓰므로
    * 사업자 정보를 한 센터로 고정하면 나머지 센터의 법정 고지가 통째로 거짓이 된다.
    * `?center=`가 없으면 서버가 기본 센터를 준다(배포돼 있는 구 링크 호환). 모르는 센터면 404이고,
    * 그때는 아래 catch가 자리표시자를 그대로 남긴다 — 남의 사업자 정보를 대신 인쇄하지 않는다. */
   var qsCenter = new URLSearchParams(location.search).get("center");
+
+  /* 배포 스냅샷(P81)은 기본 센터 것이라 `?center=` 없는 주소에만 먼저 그린다. */
+  var snapAt = "";
+  if (!qsCenter) {
+    var snapEl = document.getElementById("biz-snapshot");
+    var snap = null;
+    try { snap = snapEl ? JSON.parse(snapEl.textContent) : null; } catch (e) { snap = null; /* 깨진 스냅샷 — 폴백 그대로 */ }
+    if (render(snap)) snapAt = typeof snap.baked_at === "string" ? snap.baked_at : "";
+  }
+  /* 라이브를 못 받았는데 사본이 화면에 있으면 그 사실과 날짜를 밝힌다. */
+  function markStale() {
+    if (!snapAt || !anchor || !anchor.parentNode) return;
+    var p = document.createElement("p");
+    p.id = "biz-stale";
+    p.className = "meta";
+    p.style.margin = "4px 0 14px";
+    p.textContent = "서버에 잠시 연결하지 못해 " + snapAt + " 기준 사업자 정보를 보여 드리고 있어요. 잠시 뒤 새로 고침하면 최신 정보를 볼 수 있어요.";
+    anchor.parentNode.insertBefore(p, anchor.nextSibling);
+  }
+
+  var ctl = typeof AbortController === "function" ? new AbortController() : null;
+  var timer = setTimeout(function () { if (ctl) ctl.abort(); }, 6000);
   var bizUrl = "/api/v1/public/business" + (qsCenter ? "?center=" + encodeURIComponent(qsCenter) : "");
 
   fetch(bizUrl, ctl ? { signal: ctl.signal } : undefined)
     .then(function (res) { return res.ok ? res.json() : null; })
-    .then(function (data) {
-      if (!data || typeof data !== "object") return;
-      var unfilled = 0;
-      for (var i = 0; i < slots.length; i++) {
-        var el = slots[i];
-        var v = data[el.getAttribute("data-biz")];
-        if (typeof v === "string" && v.trim() !== "") {
-          el.textContent = v.trim();
-          el.classList.remove("ph"); /* 채워진 자리는 일반 본문으로 — 경고 칩을 벗긴다 */
-        } else {
-          unfilled++;
-        }
-      }
-      var effective = typeof data.effective_date === "string" ? data.effective_date.trim() : "";
-      if (data.complete === true && effective !== "" && unfilled === 0) {
-        var notice = document.getElementById("draft-notice");
-        if (notice && notice.parentNode) notice.parentNode.removeChild(notice);
-      }
-    })
-    .catch(function () { /* 폴백이 이미 렌더돼 있다 — 배너도 그대로 둔다(fail-closed) */ })
+    .then(function (data) { if (!render(data)) markStale(); }) /* 라이브가 이긴다 */
+    .catch(function () { markStale(); /* 폴백(또는 사본)이 이미 렌더돼 있다 */ })
     .then(function () { clearTimeout(timer); });
 })();
 </script>
