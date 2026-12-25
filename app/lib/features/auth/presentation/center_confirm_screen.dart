@@ -585,7 +585,7 @@ class CenterConfirmScreen extends ConsumerWidget {
   }
 }
 
-/// 대기실 하단 링크 줄 — 약관 · 개인정보처리방침 · 계정 삭제. 근거는 build의 주석.
+/// 대기실 하단 링크 줄 — 약관 · 개인정보처리방침 · 도움말·문의 · 계정 삭제. 근거는 build의 주석.
 ///
 /// 작게(11px 밑줄 링크) 두는 이유: 이 화면의 본론은 센터 연결이고, 이 줄은 언제든 닿아야
 /// 하되 본론과 경쟁하면 안 된다. 다만 **터치 영역은 44dp**를 지킨다([_UnderlineLink]).
@@ -601,7 +601,7 @@ class _LobbyFooterLinks extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     const dot = Text(' · ', style: TextStyle(fontSize: 11.5, color: AppColors.muted));
-    // Wrap: 글자 배율 1.35·320dp 폭에서 세 링크가 한 줄에 안 들어가면 줄바꿈된다.
+    // Wrap: 글자 배율 1.35·320dp 폭에서 네 링크가 한 줄에 안 들어가면 줄바꿈된다.
     return Wrap(
       alignment: WrapAlignment.center,
       crossAxisAlignment: WrapCrossAlignment.center,
@@ -614,6 +614,11 @@ class _LobbyFooterLinks extends StatelessWidget {
         RiseUnderlineLink(
           label: '개인정보처리방침',
           onTap: () => openLegalDocument(context, LegalLinks.privacy),
+        ),
+        dot,
+        RiseUnderlineLink(
+          label: '도움말·문의',
+          onTap: () => openLegalDocument(context, LegalLinks.support),
         ),
         dot,
         RiseUnderlineLink(

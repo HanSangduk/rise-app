@@ -1,8 +1,10 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:rise_member/core/config/legal_links.dart';
 import 'package:rise_member/core/api/dto/staff_dto.dart';
 import 'package:rise_member/core/brand/rise_mark.dart';
 import 'package:rise_member/core/api/staff_directory.dart';
@@ -476,7 +478,7 @@ void main() {
     // §36). 서버는 P55에서 열렸다(`deleteUnlinkedAccount`).
     // B5: 이름·전화번호를 수집하는 로그인 전 화면에 약관·방침 링크가 0건이었다.
     // 뮤테이션: `_LobbyFooterLinks`를 빼면 아래 전부가 죽는다.
-    const footer = ['이용약관', '개인정보처리방침', '계정 삭제'];
+    const footer = ['이용약관', '개인정보처리방침', '도움말·문의', '계정 삭제'];
 
     Future<void> seedDeclined() async {
       await seedMatched('t1');
@@ -497,7 +499,7 @@ void main() {
       'declined': seedDeclined,
     };
     for (final entry in seeds.entries) {
-      testWidgets('${entry.key} stage에서 세 링크가 보인다', (tester) async {
+      testWidgets('${entry.key} stage에서 네 링크가 보인다', (tester) async {
         await entry.value();
         await pumpScreen(tester);
         for (final label in footer) {
@@ -505,6 +507,26 @@ void main() {
         }
       });
     }
+
+    // 이름만 보면 링크가 엉뚱한 문서를 열어도 통과한다 — OS에 넘기는 주소를 본다(P84).
+    testWidgets('문서 링크 셋이 각자 제 문서를 연다', (tester) async {
+      const channel = MethodChannel('plugins.flutter.io/url_launcher');
+      final urls = <String>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'launch') urls.add((call.arguments as Map)['url'] as String);
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      await pumpScreen(tester);
+      for (final label in ['이용약관', '개인정보처리방침', '도움말·문의']) {
+        await tester.ensureVisible(find.text(label));
+        await tester.tap(find.text(label));
+        await tester.pump();
+      }
+      expect(urls, [LegalLinks.terms, LegalLinks.privacy, LegalLinks.support]);
+    });
 
     testWidgets('"계정 삭제"를 누르면 대기실 계정용 확인 화면이 열린다 — 회원 고지가 아니다', (tester) async {
       await pumpScreen(tester); // notFound

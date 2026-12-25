@@ -75,7 +75,7 @@ void main() {
     expect(find.text('문제가 생겼어요'), findsOneWidget);
     expect(find.text('다시 시도'), findsOneWidget);
 
-    for (final row in ['이용약관', '개인정보처리방침 (센터)', '로그아웃', '회원탈퇴']) {
+    for (final row in ['의견 보내기', '이용약관', '개인정보처리방침 (센터)', '로그아웃', '회원탈퇴']) {
       await scrollTo(tester, row);
       expect(find.text(row), findsOneWidget, reason: '"$row" — 로드 실패에 딸려 사라졌다');
     }
@@ -87,7 +87,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 100));
 
     expect(find.byType(CircularProgressIndicator), findsOneWidget);
-    for (final row in ['이용약관', '로그아웃', '회원탈퇴']) {
+    for (final row in ['의견 보내기', '이용약관', '로그아웃', '회원탈퇴']) {
       await scrollTo(tester, row);
       expect(find.text(row), findsOneWidget, reason: '"$row" — 로딩 뒤에 숨었다');
     }

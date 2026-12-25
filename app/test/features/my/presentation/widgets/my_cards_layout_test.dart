@@ -13,6 +13,7 @@ import 'package:rise_member/core/theme/app_theme.dart';
 import '../../../../support/font_loader.dart';
 import 'package:rise_member/core/widgets/rise_card.dart';
 import 'package:rise_member/features/my/domain/my_models.dart';
+import 'package:rise_member/features/my/presentation/widgets/help_card.dart';
 import 'package:rise_member/features/my/presentation/widgets/legal_links_card.dart';
 import 'package:rise_member/features/my/presentation/widgets/payments_card.dart';
 
@@ -67,6 +68,11 @@ void main() {
         expect(tester.takeException(), isNull);
       });
 
+      testWidgets('도움말 카드 — 360dp · 배율 $scale', (tester) async {
+        await pump(tester, const HelpCard(), scale: scale);
+        expect(tester.takeException(), isNull);
+      });
+
       testWidgets('결제 카드 — 360dp · 배율 $scale', (tester) async {
         await pump(tester, PaymentsCard(payments: payments), scale: scale);
         expect(tester.takeException(), isNull);
@@ -97,6 +103,14 @@ void main() {
         );
       }
     });
+  });
+
+  testWidgets('도움말 두 행도 44dp', (tester) async {
+    await pump(tester, const HelpCard());
+    for (final label in const ['의견 보내기', '자주 묻는 질문']) {
+      final row = find.ancestor(of: find.text(label), matching: find.byType(GestureDetector));
+      expect(tester.getSize(row.first).height, greaterThanOrEqualTo(44), reason: label);
+    }
   });
 
   group('카드 사이 리듬', () {

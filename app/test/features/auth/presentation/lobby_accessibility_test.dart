@@ -87,7 +87,7 @@ void main() {
     testWidgets('밑줄 링크는 종전대로 44dp를 지킨다(회귀 방지)', (tester) async {
       await pumpLobby(tester);
 
-      for (final label in ['이용약관', '개인정보처리방침', '계정 삭제', '번호 다시 인증하기']) {
+      for (final label in ['이용약관', '개인정보처리방침', '도움말·문의', '계정 삭제', '번호 다시 인증하기']) {
         final box = find.ancestor(of: find.text(label), matching: find.byType(ConstrainedBox));
         expect(tester.getSize(box.first).height, greaterThanOrEqualTo(44.0), reason: label);
       }
