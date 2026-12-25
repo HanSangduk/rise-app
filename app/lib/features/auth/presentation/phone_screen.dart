@@ -135,6 +135,14 @@ class _PhoneScreenState extends ConsumerState<PhoneScreen> {
                       label: '개인정보처리방침',
                       onTap: () => openLegalDocument(context, LegalLinks.appPrivacy),
                     ),
+                    const Text(' · ',
+                        style: TextStyle(fontSize: 11.5, color: AppColors.muted)),
+                    // 인증번호가 안 오는 사람이 물어볼 곳(P84) — 종전엔 로그인에 성공해야만
+                    // 도움말에 닿았다. 지원 페이지 첫 질문이 «로그인이 안 돼요»다.
+                    RiseUnderlineLink(
+                      label: '도움말·문의',
+                      onTap: () => openLegalDocument(context, LegalLinks.support),
+                    ),
                   ],
                 ),
               ],

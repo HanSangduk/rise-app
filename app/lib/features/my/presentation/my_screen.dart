@@ -24,6 +24,7 @@ import 'package:rise_member/features/my/presentation/widgets/consent_toggles.dar
 import 'package:rise_member/features/my/presentation/widgets/contract_detail_sheet.dart';
 import 'package:rise_member/features/my/presentation/widgets/contract_sign_sheet.dart';
 import 'package:rise_member/features/my/presentation/widgets/contracts_row.dart';
+import 'package:rise_member/features/my/presentation/widgets/help_card.dart';
 import 'package:rise_member/features/my/presentation/widgets/legal_links_card.dart';
 import 'package:rise_member/features/my/presentation/widgets/payments_card.dart';
 import 'package:rise_member/features/my/presentation/widgets/hold_request_sheet.dart';
@@ -88,6 +89,7 @@ class MyScreen extends ConsumerWidget {
               ],
               data: (summary) => _summaryCards(context, ref, summary, selectedLedgerPassId),
             ),
+            const HelpCard(),
             const LegalLinksCard(),
             const _CenterCard(),
           ],

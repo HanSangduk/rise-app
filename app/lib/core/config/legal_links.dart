@@ -27,8 +27,12 @@ abstract final class LegalLinks {
 
   /// 지원·자주 묻는 질문(P72). **이 화면을 정확히 지목해 설명하는 유일한 문서**인데
   /// 앱에서 닿는 경로가 스토어 상세 페이지의 지원 URL 하나뿐이었다 — 이미 설치해서
-  /// 화면을 보고 있는 사람이 가장 안 가는 곳이다. 대기실 하단 링크가 이것을 연다.
+  /// 화면을 보고 있는 사람이 가장 안 가는 곳이다. 로그인 화면·대기실 하단·마이 탭이 이것을 연다(P84).
   static const support = '$_host/support.html';
+
+  /// 의견·문의를 받는 주소(P84). **지원 페이지(`support.html`)에 적힌 주소와 같아야 한다** —
+  /// 갈라지면 한쪽으로 온 의견을 아무도 안 읽는다. `feedback_link_test`가 두 곳을 대조한다.
+  static const supportEmail = 'richramsang@gmail.com';
 
   static const terms = '$_host/terms.html';
   static const privacy = '$_host/privacy.html';
